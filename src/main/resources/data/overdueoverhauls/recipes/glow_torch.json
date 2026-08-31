@@ -1,0 +1,15 @@
+{
+  "type": "minecraft:crafting_shaped",
+  "pattern": [
+    "G",
+    "S"
+  ],
+  "key": {
+    "G": { "item": "minecraft:glow_ink_sac" },
+    "S": { "item": "minecraft:stick" }
+  },
+  "result": {
+    "item": "overdueoverhauls:glow_torch",
+    "count": 4
+  }
+}

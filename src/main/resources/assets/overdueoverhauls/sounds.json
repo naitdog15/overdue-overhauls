@@ -1,0 +1,19 @@
+{
+  "minecart.braking": {
+    "subtitle": "subtitles.overdueoverhauls.minecart.braking",
+    "sounds": [
+      {
+        "name": "overdueoverhauls:minecart/braking1",
+        "volume": 0.8
+      },
+      {
+        "name": "overdueoverhauls:minecart/braking2",
+        "volume": 0.8
+      },
+      {
+        "name": "overdueoverhauls:minecart/braking3",
+        "volume": 0.8
+      }
+    ]
+  }
+}

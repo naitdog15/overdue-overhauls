@@ -1,0 +1,43 @@
+{
+  "modmenu.nameTranslation.overdueoverhauls": "Not Mine Legacy: Overdue Overhauls",
+  "block.overdueoverhauls.glow_torch": "Glow Torch",
+  "tooltip.overdueoverhauls.glow_banner": "Glowing",
+  "tooltip.overdueoverhauls.glow_pot": "Glowing",
+  "tooltip.overdueoverhauls.glow_trim": "Glowing Coat",
+  "tooltip.overdueoverhauls.echo_trim": "Echoing",
+  "tooltip.overdueoverhauls.echo_trim_glowing": "Echoing Finish",
+  "painting.alexsmobs.dog_poker.title": "A Friend in Deed",
+  "painting.alexsmobs.dog_poker.author": "Carro3DSculpts",
+  "painting.alexsmobs.nft.title": "Ape-ex Predator",
+  "painting.alexsmobs.nft.author": "Carro3DSculpts",
+  "message.overdueoverhauls.painting_locked": "This painting must be cleared with soap first",
+
+  "item.overdueoverhauls.blast_furnace_minecart": "Minecart with Blast Furnace",
+  "entity.overdueoverhauls.blast_furnace_minecart": "Minecart with Blast Furnace",
+
+  "message.overdueoverhauls.chain_select": "Chain attached — now click the second minecart",
+  "message.overdueoverhauls.chain_deselect": "Chain selection cleared",
+  "message.overdueoverhauls.chain_linked": "Minecarts linked!",
+  "message.overdueoverhauls.chain_failed": "Cannot link these minecarts (slots occupied or train too long)",
+  "message.overdueoverhauls.chain_lost": "First minecart no longer available",
+  "message.overdueoverhauls.chain_unlinked": "Minecart unlinked",
+  "message.overdueoverhauls.chain_not_linked": "This minecart is not linked to anything",
+
+  "entity.overdueoverhauls.rideable_minecart": "Minecart",
+  "entity.overdueoverhauls.chest_minecart": "Minecart with Chest",
+  "entity.overdueoverhauls.hopper_minecart": "Minecart with Hopper",
+  "entity.overdueoverhauls.tnt_minecart": "Minecart with TNT",
+  "entity.overdueoverhauls.command_block_minecart": "Minecart with Command Block",
+  "entity.overdueoverhauls.spawner_minecart": "Minecart with Monster Spawner",
+
+  "subtitles.overdueoverhauls.minecart.braking": "Minecart brakes",
+
+  "death.attack.overdueoverhauls.minecart_ram": "%1$s was rammed by a Minecart",
+  "death.attack.overdueoverhauls.minecart_ram.player": "%1$s was rammed by %2$s in a Minecart",
+
+  "death.attack.overdueoverhauls.minecart_fling": "%1$s was flung from a Minecart",
+  "death.attack.overdueoverhauls.minecart_fling.player": "%1$s was flung from a Minecart by %2$s",
+
+  "entity.overdueoverhauls.furnace_minecart": "Minecart with Furnace",
+  "container.overdueoverhauls.furnace_minecart": "Kinetic Smelter"
+}

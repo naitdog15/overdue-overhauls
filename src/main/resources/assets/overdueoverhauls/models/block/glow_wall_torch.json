@@ -1,0 +1,23 @@
+{
+  "ambientocclusion": false,
+  "textures": {
+    "particle": "overdueoverhauls:block/glow_torch",
+    "torch": "overdueoverhauls:block/glow_torch"
+  },
+  "elements": [
+    {
+      "from": [5.5, 3.5, 11],
+      "to": [10.5, 13.5, 13],
+      "rotation": { "origin": [8, 8, 8], "axis": "x", "angle": -22.5, "rescale": true },
+      "shade": false,
+      "faces": {
+        "down":  { "uv": [7, 13, 9, 15], "texture": "#torch" },
+        "up":    { "uv": [7,  6, 9,  8], "texture": "#torch" },
+        "north": { "uv": [7,  6, 9, 16], "texture": "#torch" },
+        "south": { "uv": [7,  6, 9, 16], "texture": "#torch" },
+        "west":  { "uv": [7,  6, 9, 16], "texture": "#torch" },
+        "east":  { "uv": [7,  6, 9, 16], "texture": "#torch" }
+      }
+    }
+  ]
+}

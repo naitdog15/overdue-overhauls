@@ -1,0 +1,86 @@
+modLoader="javafml"
+loaderVersion="${loader_version_range}"
+license="${mod_license}"
+
+[[mods]]
+modId="overdueoverhauls"
+version="${mod_version}"
+displayName="Not Mine Legacy: Overdue Overhauls"
+authors="${mod_authors}"
+description='''Not Mine Legacy: Overdue Overhauls — Mock implementations inspired by Nekoma's favorite overhaul ideas.'''
+
+[[dependencies.overdueoverhauls]]
+modId="forge"
+mandatory=true
+versionRange="${forge_version_range}"
+ordering="NONE"
+side="BOTH"
+
+[[dependencies.overdueoverhauls]]
+modId="minecraft"
+mandatory=true
+versionRange="${minecraft_version_range}"
+ordering="NONE"
+side="BOTH"
+
+[[dependencies.overdueoverhauls]]
+modId="notminelegacy"
+mandatory=true
+versionRange="[${mod_version},)"
+ordering="AFTER"
+side="BOTH"
+
+# Optional. WolfArmorEnchantHandler (compat/WolfArmorEnchantHandler.java) and the enchant-table/
+# item mixins (mixin/common/WolfArmorItemEnchantMixin.java, mixin/common/WolfArmorTableEnchantMixin.java,
+# gated via mixin/OverdueOverhaulsMixinPlugin.java:13,32) require Vanilla Backport's WolfArmorItem
+# class; OverdueOverhauls.java:61 also checks it directly at startup. Gameplay mechanic, not
+# render-only → BOTH.
+[[dependencies.overdueoverhauls]]
+modId="vanillabackport"
+mandatory=false
+versionRange="[0,)"
+ordering="AFTER"
+side="BOTH"
+
+# Optional. events/DonkeyChestHandler.java:403 checks Quark directly to skip its own
+# death-drop-restore fallback when Quark (which owns that behaviour) is present.
+[[dependencies.overdueoverhauls]]
+modId="quark"
+mandatory=false
+versionRange="[0,)"
+ordering="AFTER"
+side="BOTH"
+
+# Optional. compat/SupplementariesCompat.java (SupplementariesCompat.isLoaded()) gates soap/
+# glow-ink/painting-lock/easel/iron-golem-decay interop across events/GlowInkSacHandler.java,
+# events/PaintingLockHandler.java, events/SoapGlowRemovalHandler.java,
+# events/IronGolemDecayInteractionHandler.java, recipe/SoapTrimClearRecipe.java,
+# recipe/SoapPaintingClearRecipe.java, and mixin/common/EaselPaintingLockMixin.java.
+[[dependencies.overdueoverhauls]]
+modId="supplementaries"
+mandatory=false
+versionRange="[0,)"
+ordering="AFTER"
+side="BOTH"
+
+# Optional. TropicalFishDolphinGuidanceHelper.canUseSeaVillageGuidance()
+# (aquatic/TropicalFishDolphinGuidanceHelper.java:329-330) only enables Sea Village dolphin
+# guidance when both TidalAccord (sibling module) and the Realm RPG: Sea Dwellers mod it's built
+# on are present, via ModCompat.isTidalAccordLoaded()/isSeaDwellersLoaded()
+# (compat/ModCompat.java:21-22,71,76).
+[[dependencies.overdueoverhauls]]
+modId="tidalaccord"
+mandatory=false
+versionRange="[${mod_version},)"
+ordering="AFTER"
+side="BOTH"
+
+[[dependencies.overdueoverhauls]]
+modId="seadwellers"
+mandatory=false
+versionRange="[0,)"
+ordering="AFTER"
+side="BOTH"
+
+[[mixins]]
+config="overdueoverhauls.mixins.json"

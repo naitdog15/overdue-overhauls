@@ -1,0 +1,6 @@
+{
+  "variants": {
+    "waterlogged=false": { "model": "overdueoverhauls:block/glow_torch" },
+    "waterlogged=true": { "model": "overdueoverhauls:block/glow_torch" }
+  }
+}

@@ -1,0 +1,38 @@
+{
+  "required": true,
+  "minVersion": "0.8",
+  "package": "com.temog.notminelegacy.overdueoverhauls.mixin",
+  "plugin": "com.temog.notminelegacy.overdueoverhauls.mixin.OverdueOverhaulsMixinPlugin",
+  "compatibilityLevel": "JAVA_17",
+  "priority": 500,
+  "mixins": [
+    "AbstractMinecartMixin",
+    "DolphinMixin",
+    "DolphinSwimToTreasureGoalMixin",
+    "common.ChestedHorseContainerMixin",
+    "common.ElderGuardianBeamMixin",
+    "common.EaselPaintingLockMixin",
+    "common.EchoDetectionMixin",
+    "common.HorseArmorEquipmentMixin",
+    "common.HorseArmorItemEnchantMixin",
+    "common.HorseArmorMovementEffectsMixin",
+    "common.HorseArmorTableEnchantMixin",
+    "common.IronGolemDecayMixin",
+    "common.SlotCurseBindingMixin",
+    "common.SheepGlowDataMixin",
+    "common.WolfArmorItemEnchantMixin",
+    "common.WolfArmorTableEnchantMixin"
+  ],
+  "client": [
+    "client.GuardianModelEyeRollMixin",
+    "client.ArmorTrimGlowMixin",
+    "client.BannerRendererGlowMixin",
+    "client.DecoratedPotGlowMixin",
+    "client.HumanoidArmorLayerTrimMixin",
+    "client.IronGolemRendererMixin",
+    "client.SheepFurGlowMixin"
+  ],
+  "injectors": {
+    "defaultRequire": 1
+  }
+}

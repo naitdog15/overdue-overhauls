@@ -1,0 +1,6 @@
+{
+  "parent": "minecraft:item/generated",
+  "textures": {
+    "layer0": "overdueoverhauls:block/glow_torch"
+  }
+}
