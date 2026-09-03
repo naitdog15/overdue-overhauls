@@ -29,14 +29,16 @@ import net.minecraft.world.item.DyeColor;
  * means bit-identical depth, so it draws cleanly over the vanilla chest pixels with
  * no z-fighting and no extra geometry.
  *
- * <p>The shulker box is dye-tintable the vanilla way (sheep wool / wolf collar):
- * one near-white greyscale texture ({@code shulker_box_donkey_tintable.png}) whose
- * RGB is multiplied at render time by {@link DyeColor#getTextureDiffuseColors()},
- * mirroring {@code WolfCollarLayer}'s {@code renderToBuffer(..., r, g, b, 1.0F)}
- * idiom — replacing the never-finished 16-precomputed-colour texture set (archived
- * under {@code reference/Old Assets/}, not restored). An undyed shulker box
- * (color id -1) keeps rendering exactly as before: the original hand-composed
- * {@code shulker_box_donkey.png} at white tint (1,1,1).
+ * <p>The shulker box uses 17 pre-generated textures ({@code shulker_box_donkey.png}
+ * for the undyed box plus {@code shulker_box_donkey_<DyeColor name>.png} for each of
+ * the 16 dye colours) instead of a single tinted texture. Their colours are resolved
+ * from vanilla's own post-1.14 {@code textures/entity/shulker/*.png} sheets by the
+ * workspace generator {@code _tools/generate_donkey_shulker_textures.py}; see the
+ * design doc at {@code ../../_reference/overdue-overhauls/docs/donkey-shulker/PLAN.md}
+ * for the construction and palette contract. Because the colours are baked in ahead
+ * of time rather than sampled at render time, a resource pack that retextures
+ * vanilla's own shulkers has no effect here — pack authors must override these 17
+ * mod textures directly to reskin the donkey/mule overlay.
  */
 public class ChestedHorseContainerOverlayLayer<T extends LivingEntity, M extends EntityModel<T>>
         extends RenderLayer<T, M> {
@@ -45,8 +47,16 @@ public class ChestedHorseContainerOverlayLayer<T extends LivingEntity, M extends
             OverdueOverhauls.MODID, "textures/entity/chested_horse/ender_chest_donkey.png");
     private static final ResourceLocation SHULKER_BOX_TEXTURE = new ResourceLocation(
             OverdueOverhauls.MODID, "textures/entity/chested_horse/shulker_box_donkey.png");
-    private static final ResourceLocation SHULKER_BOX_TINTABLE_TEXTURE = new ResourceLocation(
-            OverdueOverhauls.MODID, "textures/entity/chested_horse/shulker_box_donkey_tintable.png");
+    private static final ResourceLocation[] SHULKER_BOX_DYED = buildDyedTextures();
+
+    private static ResourceLocation[] buildDyedTextures() {
+        ResourceLocation[] textures = new ResourceLocation[16];
+        for (DyeColor color : DyeColor.values()) {
+            textures[color.getId()] = new ResourceLocation(OverdueOverhauls.MODID,
+                    "textures/entity/chested_horse/shulker_box_donkey_" + color.getName() + ".png");
+        }
+        return textures;
+    }
 
     public ChestedHorseContainerOverlayLayer(RenderLayerParent<T, M> parent) {
         super(parent);
@@ -61,9 +71,6 @@ public class ChestedHorseContainerOverlayLayer<T extends LivingEntity, M extends
         if (!(entity instanceof ChestedHorseContainerAccess access)) return;
 
         ResourceLocation texture;
-        float r = 1.0f;
-        float g = 1.0f;
-        float b = 1.0f;
         int type = access.overdueoverhauls$getContainerType();
         if (type == ChestedHorseContainerAccess.CONTAINER_ENDER_CHEST) {
             texture = ENDER_CHEST_TEXTURE;
@@ -72,11 +79,9 @@ public class ChestedHorseContainerOverlayLayer<T extends LivingEntity, M extends
             if (colorId < 0) {
                 texture = SHULKER_BOX_TEXTURE; // undyed — unchanged from before
             } else {
-                texture = SHULKER_BOX_TINTABLE_TEXTURE;
-                float[] diffuse = DyeColor.byId(colorId).getTextureDiffuseColors();
-                r = diffuse[0];
-                g = diffuse[1];
-                b = diffuse[2];
+                // DyeColor.byId clamps out-of-range ids to WHITE.
+                DyeColor color = DyeColor.byId(colorId);
+                texture = SHULKER_BOX_DYED[color.getId()];
             }
         } else {
             return; // plain/variant wooden chest — Building Bridges' own layer handles that
@@ -84,6 +89,6 @@ public class ChestedHorseContainerOverlayLayer<T extends LivingEntity, M extends
 
         VertexConsumer buffer = bufferSource.getBuffer(RenderType.entityCutoutNoCull(texture));
         this.getParentModel().renderToBuffer(poseStack, buffer, packedLight, OverlayTexture.NO_OVERLAY,
-                r, g, b, 1.0f);
+                1.0f, 1.0f, 1.0f, 1.0f);
     }
 }
