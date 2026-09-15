@@ -3,8 +3,11 @@ package com.temog.notminelegacy.overdueoverhauls.registry;
 import com.temog.notminelegacy.overdueoverhauls.OverdueOverhauls;
 import com.temog.notminelegacy.overdueoverhauls.recipe.EchoTrimSmithingRecipe;
 import com.temog.notminelegacy.overdueoverhauls.recipe.GlowTrimSmithingRecipe;
+import com.temog.notminelegacy.overdueoverhauls.recipe.HoneycombWaxRecipe;
+import com.temog.notminelegacy.overdueoverhauls.recipe.SoapEnchantCleanseRecipe;
 import com.temog.notminelegacy.overdueoverhauls.recipe.SoapPaintingClearRecipe;
 import com.temog.notminelegacy.overdueoverhauls.recipe.SoapTrimClearRecipe;
+import com.temog.notminelegacy.overdueoverhauls.recipe.SoapWaxRemoveRecipe;
 
 import net.minecraft.world.item.crafting.RecipeSerializer;
 import net.minecraftforge.eventbus.api.IEventBus;
@@ -40,6 +43,24 @@ public final class OORecipes {
             SOAP_TRIM_CLEAR_SERIALIZER = RECIPE_SERIALIZERS.register(
                     "soap_trim_clear",
                     SoapTrimClearRecipe.Serializer::new);
+
+    /** Serializer for the "soap + enchanted item → item without enchantments" recipe. */
+    public static final RegistryObject<RecipeSerializer<SoapEnchantCleanseRecipe>>
+            SOAP_ENCHANT_CLEANSE_SERIALIZER = RECIPE_SERIALIZERS.register(
+                    "soap_enchant_cleanse",
+                    SoapEnchantCleanseRecipe.Serializer::new);
+
+    /** Serializer for the "honeycomb + enchantable item → waxed item" recipe. */
+    public static final RegistryObject<RecipeSerializer<HoneycombWaxRecipe>>
+            HONEYCOMB_WAX_SERIALIZER = RECIPE_SERIALIZERS.register(
+                    "honeycomb_item_wax",
+                    HoneycombWaxRecipe.Serializer::new);
+
+    /** Serializer for the "soap + waxed item → item with wax removed" recipe. */
+    public static final RegistryObject<RecipeSerializer<SoapWaxRemoveRecipe>>
+            SOAP_WAX_REMOVE_SERIALIZER = RECIPE_SERIALIZERS.register(
+                    "soap_item_unwax",
+                    SoapWaxRemoveRecipe.Serializer::new);
 
     public static void register(IEventBus bus) {
         RECIPE_SERIALIZERS.register(bus);

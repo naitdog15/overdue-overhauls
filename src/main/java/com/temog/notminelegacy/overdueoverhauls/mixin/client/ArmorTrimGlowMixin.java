@@ -158,16 +158,15 @@ public class ArmorTrimGlowMixin {
                 + "Lcom/mojang/blaze3d/vertex/PoseStack;"
                 + "Lnet/minecraft/client/renderer/MultiBufferSource;I"
                 + "Lnet/minecraft/world/item/armortrim/ArmorTrim;"
-                + "Lnet/minecraft/client/model/Model;Z)V",
-        at = @At("TAIL"),
-        require = 0)
+                + "Lnet/minecraft/client/model/HumanoidModel;Z)V",
+        at = @At("TAIL"))
     private void temog$renderGlowOverlay(
             ArmorMaterial material,
             PoseStack poseStack,
             MultiBufferSource bufferSource,
             int packedLight,
             ArmorTrim trim,
-            Model model,
+            HumanoidModel model,
             boolean innerModel,
             CallbackInfo ci) {
         if (!temog$trimGlowing.get()) return;

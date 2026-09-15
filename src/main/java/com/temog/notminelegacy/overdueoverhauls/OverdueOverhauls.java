@@ -4,6 +4,7 @@ import com.temog.notminelegacy.overdueoverhauls.aquatic.TropicalFishDolphinGuida
 import com.mojang.logging.LogUtils;
 import com.temog.notminelegacy.overdueoverhauls.config.ArmorEnchantConfig;
 import com.temog.notminelegacy.overdueoverhauls.config.IronGolemDecayConfig;
+import com.temog.notminelegacy.overdueoverhauls.config.LuckXpConfig;
 import com.temog.notminelegacy.overdueoverhauls.minecart.MinecartOverhaulConfig;
 import com.temog.notminelegacy.overdueoverhauls.minecart.network.MinecartNetwork;
 import com.temog.notminelegacy.overdueoverhauls.registry.OOBlocks;
@@ -62,6 +63,8 @@ public class OverdueOverhauls {
         modEventBus.addListener(ArmorEnchantConfig::onConfigLoad);
         ModLoadingContext.get().registerConfig(ModConfig.Type.COMMON,
                 IronGolemDecayConfig.SPEC, "overdueoverhauls-iron-golem-decay.toml");
+        ModLoadingContext.get().registerConfig(ModConfig.Type.COMMON,
+                LuckXpConfig.SPEC, "overdueoverhauls-luck-xp.toml");
         MinecartNetwork.register();
 
         if (ModList.get().isLoaded("vanillabackport")) {

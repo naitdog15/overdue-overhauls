@@ -13,7 +13,7 @@ import org.spongepowered.asm.mixin.injection.callback.CallbackInfo;
 import com.mojang.blaze3d.vertex.PoseStack;
 import com.mojang.logging.LogUtils;
 
-import net.minecraft.client.model.Model;
+import net.minecraft.client.model.HumanoidModel;
 import net.minecraft.client.renderer.MultiBufferSource;
 import net.minecraft.client.renderer.entity.layers.HumanoidArmorLayer;
 import net.minecraft.client.renderer.texture.MissingTextureAtlasSprite;
@@ -46,16 +46,15 @@ public abstract class HumanoidArmorLayerTrimMixin {
             + "Lcom/mojang/blaze3d/vertex/PoseStack;"
             + "Lnet/minecraft/client/renderer/MultiBufferSource;I"
             + "Lnet/minecraft/world/item/armortrim/ArmorTrim;"
-            + "Lnet/minecraft/client/model/Model;Z)V",
-        at = @At("HEAD"),
-        require = 0)
+            + "Lnet/minecraft/client/model/HumanoidModel;Z)V",
+        at = @At("HEAD"))
     private void notMineLegacy$logMissingTrimSprite(
             ArmorMaterial armorMaterial,
             PoseStack poseStack,
             MultiBufferSource bufferSource,
             int light,
             ArmorTrim trim,
-            Model model,
+            HumanoidModel model,
             boolean isInner,
             CallbackInfo ci) {
 
