@@ -5,9 +5,12 @@ import com.mojang.logging.LogUtils;
 import com.temog.notminelegacy.overdueoverhauls.config.ArmorEnchantConfig;
 import com.temog.notminelegacy.overdueoverhauls.config.IronGolemDecayConfig;
 import com.temog.notminelegacy.overdueoverhauls.config.LuckXpConfig;
+import com.temog.notminelegacy.overdueoverhauls.config.ReachEnchantConfig;
+import com.temog.notminelegacy.overdueoverhauls.enchant.ReachEnchantHooks;
 import com.temog.notminelegacy.overdueoverhauls.minecart.MinecartOverhaulConfig;
 import com.temog.notminelegacy.overdueoverhauls.minecart.network.MinecartNetwork;
 import com.temog.notminelegacy.overdueoverhauls.registry.OOBlocks;
+import com.temog.notminelegacy.overdueoverhauls.registry.OOEnchantments;
 import com.temog.notminelegacy.overdueoverhauls.registry.OOEntities;
 import com.temog.notminelegacy.overdueoverhauls.registry.OOItems;
 import com.temog.notminelegacy.overdueoverhauls.registry.OORecipes;
@@ -45,8 +48,11 @@ public class OverdueOverhauls {
         OOEntities.register(modEventBus);
         OOSounds.register(modEventBus);
         OOMenus.register(modEventBus);
+        OOEnchantments.register(modEventBus);
 
         modEventBus.addListener(this::commonSetup);
+        // Lets other modules widen Reach's targets over InterModComms (see ReachEnchantHooks).
+        modEventBus.addListener(ReachEnchantHooks::onInterModProcess);
 
         // Minecart overhaul config + network
         ModLoadingContext.get().registerConfig(ModConfig.Type.COMMON,
@@ -65,6 +71,8 @@ public class OverdueOverhauls {
                 IronGolemDecayConfig.SPEC, "overdueoverhauls-iron-golem-decay.toml");
         ModLoadingContext.get().registerConfig(ModConfig.Type.COMMON,
                 LuckXpConfig.SPEC, "overdueoverhauls-luck-xp.toml");
+        ModLoadingContext.get().registerConfig(ModConfig.Type.COMMON,
+                ReachEnchantConfig.SPEC, "overdueoverhauls-reach-enchant.toml");
         MinecartNetwork.register();
 
         if (ModList.get().isLoaded("vanillabackport")) {
