@@ -6,10 +6,12 @@ import com.temog.notminelegacy.overdueoverhauls.config.ArmorEnchantConfig;
 import com.temog.notminelegacy.overdueoverhauls.config.IronGolemDecayConfig;
 import com.temog.notminelegacy.overdueoverhauls.config.LuckXpConfig;
 import com.temog.notminelegacy.overdueoverhauls.config.ReachEnchantConfig;
+import com.temog.notminelegacy.overdueoverhauls.enchant.MendingProviderHooks;
 import com.temog.notminelegacy.overdueoverhauls.enchant.ReachEnchantHooks;
 import com.temog.notminelegacy.overdueoverhauls.minecart.MinecartOverhaulConfig;
 import com.temog.notminelegacy.overdueoverhauls.minecart.network.MinecartNetwork;
 import com.temog.notminelegacy.overdueoverhauls.registry.OOBlocks;
+import com.temog.notminelegacy.overdueoverhauls.registry.OOAttributes;
 import com.temog.notminelegacy.overdueoverhauls.registry.OOEnchantments;
 import com.temog.notminelegacy.overdueoverhauls.registry.OOEntities;
 import com.temog.notminelegacy.overdueoverhauls.registry.OOItems;
@@ -49,10 +51,13 @@ public class OverdueOverhauls {
         OOSounds.register(modEventBus);
         OOMenus.register(modEventBus);
         OOEnchantments.register(modEventBus);
+        OOAttributes.register(modEventBus);
 
         modEventBus.addListener(this::commonSetup);
         // Lets other modules widen Reach's targets over InterModComms (see ReachEnchantHooks).
         modEventBus.addListener(ReachEnchantHooks::onInterModProcess);
+        // Lets other modules add pet armor to the Mending pass over InterModComms (see MendingProviderHooks).
+        modEventBus.addListener(MendingProviderHooks::onInterModProcess);
 
         // Minecart overhaul config + network
         ModLoadingContext.get().registerConfig(ModConfig.Type.COMMON,
