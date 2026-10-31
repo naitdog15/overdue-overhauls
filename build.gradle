@@ -199,8 +199,8 @@ dependencies {
     // --- Third-party compat jars (see DEV_JARS.md). Compile-only, remapped by fg.deobf from the
     // literal file in run/mods_raw. Every one of these is gated at runtime by a ModList check or a
     // mixin-plugin gate, so the module loads with them absent.
-    compileOnly fg.deobf(files('run/mods_raw/vanillabackport-forge-1.20.1-1.1.5.1.jar'))
-    // VanillaBackport's own mods.toml mandatorily requires 'platform' [1.2.11,). Leaving it
+    compileOnly fg.deobf(files('run/mods_raw/VanillaBackport-forge-1.20.1-1.2.1.jar'))
+    // VanillaBackport's own mods.toml mandatorily requires 'platform' [1.4,). Leaving it
     // unstaged makes FML's ModSorter report a missing-mandatory-dependency ERROR at boot which,
     // in this dev environment, also takes down Mixin's earliest -mixin.config= resource read for
     // THIS mod's own overdueoverhauls.mixins.json (MixinInitialisationError, config resource
@@ -208,7 +208,7 @@ dependencies {
     // runClient smoke test: reproduces reliably without this jar staged, resolves cleanly
     // (TITLESCREEN_SETTLED, zero missing mod requirements) with it staged. Required for
     // VanillaBackport to be present at all, regardless of the mixin side effect.
-    compileOnly fg.deobf(files('run/mods_raw/Platform-forge-1.20.1-1.2.11.3.jar'))
+    compileOnly fg.deobf(files('run/mods_raw/Platform-forge-1.20.1-1.4.1.jar'))
 
     // --- Sibling NML module jars (see DEV_JARS.md). Staged from run/mods_raw under the
     // deterministic coordinate local.runmods:<modid>:1.0.0 by syncStagedRunModsRepo() below, so

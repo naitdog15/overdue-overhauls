@@ -8,7 +8,8 @@ missing jar fails `compileJava`. See `../../_tools/split-manifests/INSTANTIATION
 | Filename | Scope | Source location | sha256 |
 |---|---|---|---|
 | notminelegacy-1.0.0.jar | compile (mandatory sibling dep) + runtime | `../../_tools/built-jars/` (freshly built by the split repo; `../../_tools/seed-jars/` is the bootstrap fallback) | `55b112e5f56132e82847bff0804365901d9dff10bc7c89e3688beb871426a6ea` |
-| vanillabackport-forge-1.20.1-1.1.5.1.jar | compile (compileOnly, optional compat dep) + runtime | original workspace `modern_1.20.1/run/mods_raw/` (also mirrored in `run_cached/mods_raw`) | `31256dff6ca13abfcaf8ac44c46e5df13015e812aa92879f2f71c44447e637e0` |
+| VanillaBackport-forge-1.20.1-1.2.1.jar | compile (compileOnly, optional compat dep) + runtime | `_dev-env/mods/` (workspace root) | `4a21209a034466f83eb1fcde3e0dff9c6aa17a6ad15889bb57561bfcd3e90b4b` |
+| Platform-forge-1.20.1-1.4.1.jar | compile (compileOnly; VanillaBackport 1.2.1 mandatorily requires platform [1.4,)) + runtime | `_dev-env/mods/` (workspace root) | `a6822a35a4fddc7aa13f00066fb97b9766add1627f557eb9895788bfea81ce5f` |
 
 ## Notes
 

@@ -11,7 +11,6 @@ import com.temog.notminelegacy.overdueoverhauls.enchant.ReachEnchantHooks;
 import com.temog.notminelegacy.overdueoverhauls.minecart.MinecartOverhaulConfig;
 import com.temog.notminelegacy.overdueoverhauls.minecart.network.MinecartNetwork;
 import com.temog.notminelegacy.overdueoverhauls.registry.OOBlocks;
-import com.temog.notminelegacy.overdueoverhauls.registry.OOAttributes;
 import com.temog.notminelegacy.overdueoverhauls.registry.OOEnchantments;
 import com.temog.notminelegacy.overdueoverhauls.registry.OOEntities;
 import com.temog.notminelegacy.overdueoverhauls.registry.OOItems;
@@ -51,7 +50,6 @@ public class OverdueOverhauls {
         OOSounds.register(modEventBus);
         OOMenus.register(modEventBus);
         OOEnchantments.register(modEventBus);
-        OOAttributes.register(modEventBus);
 
         modEventBus.addListener(this::commonSetup);
         // Lets other modules widen Reach's targets over InterModComms (see ReachEnchantHooks).

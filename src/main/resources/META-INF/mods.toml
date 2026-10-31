@@ -9,6 +9,9 @@ displayName="Not Mine Legacy: Overdue Overhauls"
 authors="${mod_authors}"
 description='''Not Mine Legacy: Overdue Overhauls — Mock implementations inspired by Nekoma's favorite overhaul ideas.'''
 
+[modproperties.overdueoverhauls]
+nmlBuiltAgainst="1.1.0"
+
 [[dependencies.overdueoverhauls]]
 modId="forge"
 mandatory=true
@@ -26,7 +29,7 @@ side="BOTH"
 [[dependencies.overdueoverhauls]]
 modId="notminelegacy"
 mandatory=true
-versionRange="[${mod_version},)"
+versionRange="[1.0.0,)"
 ordering="AFTER"
 side="BOTH"
 
@@ -38,7 +41,7 @@ side="BOTH"
 [[dependencies.overdueoverhauls]]
 modId="vanillabackport"
 mandatory=false
-versionRange="[0,)"
+versionRange="[1.2.1,)"
 ordering="AFTER"
 side="BOTH"
 
