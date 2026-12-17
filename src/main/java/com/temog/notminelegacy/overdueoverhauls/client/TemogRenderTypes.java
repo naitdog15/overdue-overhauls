@@ -58,46 +58,4 @@ public class TemogRenderTypes extends RenderStateShard {
     public static RenderType trimGlow(ResourceLocation atlasTexture) {
         return TRIM_GLOW.apply(atlasTexture);
     }
-
-    // ── Inverted pot glow ───────────────────────────────────────────
-
-    /**
-     * Additive emissive render type using the custom
-     * {@code temog_pot_glow_inverted} shader, which <em>inverts</em> the
-     * texture RGB in the fragment stage. Dark pattern pixels become bright and
-     * bright background pixels become dark, so only the design shape on a
-     * decorated pot glows when combined with additive blending.
-     */
-    private static final ShaderStateShard POT_GLOW_INVERTED_SHADER =
-            new ShaderStateShard(TemogShaders::getPotGlowInvertedShader);
-
-    private static final Function<ResourceLocation, RenderType> POT_GLOW_INVERTED =
-            Util.memoize((texture) -> {
-                RenderType.CompositeState state = RenderType.CompositeState.builder()
-                        .setShaderState(POT_GLOW_INVERTED_SHADER)
-                        .setTextureState(new RenderStateShard.TextureStateShard(texture, false, false))
-                        .setTransparencyState(ADDITIVE_TRANSPARENCY)
-                        .setWriteMaskState(COLOR_WRITE)
-                        .setLayeringState(VIEW_OFFSET_Z_LAYERING)
-                        .setCullState(NO_CULL)
-                        .createCompositeState(false);
-                return RenderType.create(
-                        "temog_pot_glow_inverted",
-                        DefaultVertexFormat.NEW_ENTITY,
-                        VertexFormat.Mode.QUADS,
-                        256,
-                        false, false,
-                        state);
-            });
-
-    /**
-     * Returns a cached additive-blend, emissive, inverted-texture render type
-     * for rendering glowing design overlays on decorated pots.
-     *
-     * @param atlasTexture the decorated pot atlas texture location
-     * @return the render type (memoized per texture)
-     */
-    public static RenderType potGlowInverted(ResourceLocation atlasTexture) {
-        return POT_GLOW_INVERTED.apply(atlasTexture);
-    }
 }

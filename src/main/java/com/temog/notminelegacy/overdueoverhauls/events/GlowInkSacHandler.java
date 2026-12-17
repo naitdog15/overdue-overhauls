@@ -76,6 +76,7 @@ public final class GlowInkSacHandler {
         ItemStack heldStack = event.getItemStack();
 
         if (!heldStack.is(Items.GLOW_INK_SAC)) return;
+        if (!player.mayBuild()) return;
 
         BlockEntity be = level.getBlockEntity(pos);
 
@@ -97,7 +98,11 @@ public final class GlowInkSacHandler {
 
             if (currentlyGlowing) {
                 // When Supplementaries is loaded, glow can only be removed with soap
-                if (SupplementariesCompat.isLoaded()) return;
+                if (SupplementariesCompat.isLoaded()) {
+                    event.setCanceled(true);
+                    event.setCancellationResult(InteractionResult.PASS);
+                    return;
+                }
                 data.remove(TAG_GLOWING);
                 level.playSound(null, pos, SoundEvents.INK_SAC_USE, SoundSource.BLOCKS, 1.0f, 0.8f);
             } else {
@@ -129,7 +134,11 @@ public final class GlowInkSacHandler {
 
             if (currentlyGlowing) {
                 // When Supplementaries is loaded, glow can only be removed with soap
-                if (SupplementariesCompat.isLoaded()) return;
+                if (SupplementariesCompat.isLoaded()) {
+                    event.setCanceled(true);
+                    event.setCancellationResult(InteractionResult.PASS);
+                    return;
+                }
                 data.remove(TAG_GLOWING);
                 level.playSound(null, pos, SoundEvents.INK_SAC_USE, SoundSource.BLOCKS, 1.0f, 0.8f);
             } else {
@@ -171,7 +180,11 @@ public final class GlowInkSacHandler {
 
             if (currentlyGlowing) {
                 // When Supplementaries is loaded, glow can only be removed with soap
-                if (SupplementariesCompat.isLoaded()) return;
+                if (SupplementariesCompat.isLoaded()) {
+                    event.setCanceled(true);
+                    event.setCancellationResult(InteractionResult.PASS);
+                    return;
+                }
                 sheep.getEntityData().set(SheepGlowData.GLOWING, false);
                 level.playSound(null, sheep.blockPosition(), SoundEvents.INK_SAC_USE,
                         SoundSource.NEUTRAL, 1.0f, 0.8f);

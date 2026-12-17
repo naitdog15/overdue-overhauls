@@ -4,11 +4,12 @@ import com.google.gson.Gson;
 import com.google.gson.GsonBuilder;
 import com.google.gson.JsonObject;
 import com.mojang.logging.LogUtils;
+import com.temog.notminelegacy.overdueoverhauls.minecart.MinecartOverhaulConfig;
 import org.slf4j.Logger;
 
 import java.util.Collections;
-import java.util.HashMap;
 import java.util.Map;
+import java.util.concurrent.ConcurrentHashMap;
 
 /**
  * Static registry of {@link TrainPhysicsProfile} instances.
@@ -22,7 +23,17 @@ public final class TrainPhysicsRegistry {
     private static final Logger LOGGER = LogUtils.getLogger();
     private static final Gson GSON = new GsonBuilder().create();
 
-    private static final Map<String, TrainPhysicsProfile> PROFILES = new HashMap<>();
+    private static final Map<String, TrainPhysicsProfile> PROFILES = new ConcurrentHashMap<>();
+
+    /**
+     * Bumped on every registration (default rebuild from config, JSON profile load, ...).
+     * Lets {@link TrainPhysicsManager} drop its shared plain-cart params the moment any
+     * profile changes.
+     */
+    private static volatile int generation;
+
+    /** Config-derived tension settings (raw values); replaced whenever the default profile is rebuilt. */
+    private static volatile TensionSettings tension = TensionSettings.DEFAULTS;
 
     /** Profile ID used when none is specified on a train. */
     public static final String DEFAULT_PROFILE_ID = "default";
@@ -37,7 +48,7 @@ public final class TrainPhysicsRegistry {
 
     /** Get a profile by ID.  Falls back to "default" if not found. */
     public static TrainPhysicsProfile get(String id) {
-        TrainPhysicsProfile p = PROFILES.get(id);
+        TrainPhysicsProfile p = id == null ? null : PROFILES.get(id);
         if (p != null) return p;
         LOGGER.warn("[OO Physics] Unknown profile '{}', falling back to default", id);
         return PROFILES.get(DEFAULT_PROFILE_ID);
@@ -48,10 +59,58 @@ public final class TrainPhysicsRegistry {
         return Collections.unmodifiableMap(PROFILES);
     }
 
+    /** Current tension settings (never null). Master switch is {@link TensionSettings#enabled()}. */
+    public static TensionSettings tension() {
+        return tension;
+    }
+
+    /** True when the tension model is switched on in config. Cheap: reads a cached snapshot. */
+    public static boolean tensionEnabled() {
+        return tension.enabled();
+    }
+
     // ── Registration ───────────────────────────────────────────────────
 
+    /** Registers a profile, replacing any existing profile with the same id. */
     public static void register(TrainPhysicsProfile profile) {
         PROFILES.put(profile.id(), profile);
+        generation++;
+    }
+
+    /** Registration counter; changes whenever any profile is (re)registered. */
+    static int generation() {
+        return generation;
+    }
+
+    /**
+     * Re-registers the "default" profile from the loaded {@link MinecartOverhaulConfig}.
+     * The speed/acceleration/jerk/gamma fields and the tension fields (c0 = rollingResistance,
+     * c2 = airDrag, maxTractiveForce = enginePull, maxDraftForce = couplerTearLimit,
+     * maxBuffForce = bufferLimit) come from config; every other field keeps its built-in default.
+     * The full tension settings snapshot is also published via {@link #tension()}. Must only be called once the config is loaded.
+     */
+    public static void rebuildDefaultFromConfig() {
+        double maxSpeed = MinecartOverhaulConfig.MAX_SPEED.get();
+        double boostedSpeed = MinecartOverhaulConfig.BOOSTED_MAX_SPEED_BPS.get();
+        if (boostedSpeed < maxSpeed) {
+            LOGGER.warn("[OO Physics] boostedMaxSpeedBps ({}) is below maxSpeed ({}); using maxSpeed as the boosted cap",
+                    boostedSpeed, maxSpeed);
+        }
+        TensionSettings ts = TensionSettings.fromConfig();
+        tension = ts;
+        register(TrainPhysicsProfile.builder(DEFAULT_PROFILE_ID)
+                .c0(ts.rollingResistance())
+                .c2(ts.airDrag())
+                .maxTractiveForce(ts.enginePull())
+                .maxDraftForce(ts.couplerTearLimit())
+                .maxBuffForce(ts.bufferLimit())
+                .vCapBaseBps(maxSpeed)
+                .vCapPoweredBps(Math.max(boostedSpeed, maxSpeed))
+                .aCapUpBps2(MinecartOverhaulConfig.GOVERNOR_A_CAP_UP.get())
+                .aCapDownBps2(MinecartOverhaulConfig.GOVERNOR_A_CAP_DOWN.get())
+                .jerkCapBps3(MinecartOverhaulConfig.GOVERNOR_JERK_CAP.get())
+                .gamma(MinecartOverhaulConfig.GOVERNOR_GAMMA.get())
+                .build());
     }
 
     // ── Built-in profiles ──────────────────────────────────────────────

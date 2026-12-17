@@ -16,6 +16,8 @@ import org.slf4j.LoggerFactory;
  */
 public final class TrainPhysicsParams {
     private static final Logger LOGGER = LoggerFactory.getLogger("OO_PhysicsParams");
+    /** "profileId:field" keys whose sanity-clamp warning has already been logged. */
+    private static final java.util.Set<String> WARNED_CLAMPS = java.util.concurrent.ConcurrentHashMap.newKeySet();
     // ── Speed / acceleration governance ────────────────────────────────
     private final double vCapBaseBps;
     private final double vCapPoweredBps;
@@ -64,6 +66,9 @@ public final class TrainPhysicsParams {
     private final double totalMass;
     private final int cartCount;
 
+    // ── Tension model (effective values; see Tension) ───────────────────
+    private final Tension tension;
+
     private TrainPhysicsParams(
             double vCapBaseBps, double vCapPoweredBps,
             double aCapUpBps2, double aCapDownBps2,
@@ -76,7 +81,7 @@ public final class TrainPhysicsParams {
             double slack, double stiffnessK, double dampingC,
             double maxDraftForce, double maxBuffForce,
             double globalMaxCapBps,
-            double totalMass, int cartCount) {
+            double totalMass, int cartCount, Tension tension) {
         this.vCapBaseBps         = vCapBaseBps;
         this.vCapPoweredBps      = vCapPoweredBps;
         this.vCapBaseBpt         = vCapBaseBps / 20.0;
@@ -110,7 +115,30 @@ public final class TrainPhysicsParams {
         this.globalMaxCapBpt     = globalMaxCapBps / 20.0;
         this.totalMass           = totalMass;
         this.cartCount           = cartCount;
+        this.tension             = tension;
     }
+
+    /**
+     * Effective tension-model values for one train: config values multiplied by the profile/modifier
+     * multipliers. Pull is mass x b/s^2, speeds are horizontal b/s. Read by {@link TrainTension}; the
+     * solver never reads config.
+     *
+     * @param enginePull       per fueled engine, x tractionMultiplier
+     * @param riderPull        rider-driven train without an engine, x tractionMultiplier
+     * @param rolling          b/s^2 per mass, x resistance multipliers
+     * @param airDrag          per cart per (b/s)^2, x resistance multipliers
+     * @param gradeAccel       b/s^2 per mass on 45 degrees, x gradeMultiplier
+     * @param draftLimit       couplerTearLimit
+     * @param bufferLimit      bufferLimit
+     */
+    public record Tension(boolean enabled, double enginePull, boolean fuelDurationOnly,
+                          double riderPull, double riderRatedSpeed,
+                          double rolling, double airDrag, double gradeAccel,
+                          double draftLimit, double bufferLimit, double railAssist,
+                          double tearOverload, int tearTicks, double tearInstantRatio,
+                          double strainWarn, boolean feedback,
+                          double underwaterEngineMult, double boostedGradePenalty,
+                          double lavaRatedBps) {}
 
     // ── Getters ────────────────────────────────────────────────────────
 
@@ -146,6 +174,8 @@ public final class TrainPhysicsParams {
     public double globalMaxCapBpt()      { return globalMaxCapBpt; }
     public double totalMass()            { return totalMass; }
     public int cartCount()               { return cartCount; }
+    /** Effective tension-model values (never null). */
+    public Tension tension()             { return tension; }
 
     // ── Compute ────────────────────────────────────────────────────────
 
@@ -168,8 +198,8 @@ public final class TrainPhysicsParams {
                                    profile.vCapPoweredBps());
 
         // Sanity: clamp caps that exceed globalMaxCap and log a warning
-        vCapBase    = sanityClamp(vCapBase, maxCap, "vCapBase");
-        vCapPowered = sanityClamp(vCapPowered, maxCap, "vCapPowered");
+        vCapBase    = sanityClamp(vCapBase, maxCap, profile.id(), "vCapBase");
+        vCapPowered = sanityClamp(vCapPowered, maxCap, profile.id(), "vCapPowered");
         vCapBase    = clamp(vCapBase, 1.0, maxCap);
         vCapPowered = clamp(vCapPowered, vCapBase, maxCap);
 
@@ -216,6 +246,18 @@ public final class TrainPhysicsParams {
         double draftForce   = state.minMaxDraftForce();
         double buffForce    = state.minMaxBuffForce();
 
+        TensionSettings ts = TrainPhysicsRegistry.tension();
+        Tension tension = new Tension(
+                ts.enabled(),
+                ts.enginePull() * tractMul, ts.fuelDurationOnly(),
+                ts.riderPull() * tractMul, ts.riderRatedSpeed(),
+                ts.rollingResistance() * totalResistMul, ts.airDrag() * totalResistMul,
+                ts.gradeAccel() * gradeMul,
+                ts.couplerTearLimit(), ts.bufferLimit(), ts.poweredRailAssist(),
+                ts.tearOverload(), ts.tearTicks(), ts.tearInstantRatio(),
+                ts.strainWarn(), ts.feedback(),
+                ts.underwaterEngineMult(), ts.boostedGradePenalty(), ts.lavaRatedBps());
+
         return new TrainPhysicsParams(
                 vCapBase, vCapPowered,
                 aCapUp, aCapDown, jerkCap, gamma,
@@ -224,7 +266,7 @@ public final class TrainPhysicsParams {
                 brakeMul, brakeCoeff,
                 slack, stiffK, dampC, draftForce, buffForce,
                 maxCap,
-                state.totalMass(), state.cartCount()
+                state.totalMass(), state.cartCount(), tension
         );
     }
 
@@ -233,14 +275,21 @@ public final class TrainPhysicsParams {
         return override >= 0 ? override : profileDefault;
     }
 
-    /** Clamp to maxCap and log a warning if the value exceeded it. */
-    private static double sanityClamp(double value, double maxCap, String name) {
+    /** Clamp to maxCap; logs a warning once per (profile id + field). */
+    private static double sanityClamp(double value, double maxCap, String profileId, String name) {
         if (value > maxCap) {
-            LOGGER.warn("[OO Physics] {} ({} bps) exceeds globalMaxCap ({} bps) — clamped",
-                    name, String.format("%.1f", value), String.format("%.1f", maxCap));
+            if (WARNED_CLAMPS.add(profileId + ":" + name)) {
+                LOGGER.warn("[OO Physics] profile '{}' {} ({} bps) exceeds globalMaxCap ({} bps) — clamped",
+                        profileId, name, String.format("%.1f", value), String.format("%.1f", maxCap));
+            }
             return maxCap;
         }
         return value;
+    }
+
+    /** Forget which clamp warnings were logged (so a reload can warn again). */
+    static void resetClampWarnings() {
+        WARNED_CLAMPS.clear();
     }
 
     private static double clamp(double v, double min, double max) {

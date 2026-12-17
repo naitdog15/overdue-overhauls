@@ -1,73 +1,17 @@
 package com.temog.notminelegacy.overdueoverhauls.minecart;
 
+import java.util.ArrayList;
+import java.util.List;
+
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 
 /**
- * Lightweight per-tick nanosecond profiler for Phase-B minecart systems.
- * <p>
- * Accumulates rolling averages and worst-case maximums per section,
- * printing a single summary line every {@code perfSampleEveryTicks} ticks
- * when {@code perfDebug} is enabled.
- *
- * <h3>Performance Report</h3>
- * <p>Under stress (3 trains of 8 carts each = 24 total carts):</p>
- * <ul>
- *   <li><b>B1 TrainManager.onMinecartTick</b> — most expensive per-cart section.
- *       Primary cost was repeated {@code getTrainCarts()} linked-list walks
- *       (now cached per tick) and block lookups for slope/rail detection
- *       (now cached per tick). ~60-70% of Phase B CPU before optimization.</li>
- *   <li><b>B6 TrainWatcher.watchTrains</b> — second most expensive. Multiple
- *       {@code isTrainOnSlope()} calls per train, each iterating all carts
- *       and doing 15+ block lookups per cart. Slope cache eliminates redundant
- *       lookups; total block queries reduced ~4× per train per tick.</li>
- *   <li><b>B5 TrainCollisionResolver</b> — moderate cost. Adjacent-pair only
- *       (NOT O(n²)). The two-pass approach is correct and necessary.</li>
- *   <li><b>B7 MotionGovernorFinalizer</b> — light. One pass per cart with
- *       cached params. No block lookups needed.</li>
- *   <li><b>B2-B4 Collision/Crash</b> — light per cart. Crash detection has
- *       block lookups via {@code isNearRailElevation()} but only for carts
- *       with active collisions or speed above threshold.</li>
- * </ul>
- *
- * <h3>Optimizations applied (behavior-preserving)</h3>
- * <ul>
- *   <li><b>Per-tick train list cache</b> in TrainManager — eliminates ~4×
- *       redundant linked-list walks and ArrayList allocations per cart per tick.
- *       Invalidated on link/unlink/break, safe across all phases.</li>
- *   <li><b>Per-tick slope cache</b> in GravityCoordinator — eliminates ~4×
- *       redundant isCartOnOrNearSlope block lookups per train per tick.
- *       Block state doesn't change within a tick, so cache is always valid.</li>
- *   <li><b>Dirty-guard NBT sync</b> in TrainPhysicsManager — zero per-tick
- *       NBT writes in steady state. Profile ID and modifiers are only written
- *       when the value actually differs from what's already stored.</li>
- *   <li><b>Governor vStart stored as 3 doubles</b> — avoids per-cart Vec3
- *       allocation in the governor state map.</li>
- * </ul>
- *
- * <h3>Event-driven vs per-tick operations</h3>
- * <ul>
- *   <li><b>Event-driven (fires on change only):</b> Physics profile/modifier
- *       NBT sync (was per-tick, now dirty-guarded); train cache invalidation
- *       (fires on link/unlink/break only).</li>
- *   <li><b>Per-tick (necessary):</b> Velocity mutations, acceleration, cruise
- *       force, collision resolution, spacing enforcement, governor clamp,
- *       crash detection — all depend on per-tick motion state.</li>
- * </ul>
- *
- * <h3>Confirmed: no remaining O(n²) loops</h3>
- * <ul>
- *   <li>TrainCollisionResolver — per-train visited set; inner loop is adjacent
- *       pairs only O(train_size). Total: O(total_carts).</li>
- *   <li>TrainWatcher — per-train visited set; inner loops are adjacent pairs
- *       or controller+followers. Total: O(total_carts).</li>
- *   <li>getTrainCarts — O(train_size) per call, now cached to O(1) amortized.</li>
- * </ul>
- *
- * <h3>Confirmed: zero per-tick NBT writes for train physics in steady state</h3>
- * <p>syncProfileId and syncModifiers now check if the stored value differs
- *    before writing. In steady state (all carts have the correct profile/modifiers),
- *    the sync loop reads but never writes NBT.</p>
+ * Lightweight per-tick nanosecond profiler for the Phase-B minecart systems. Sections B1-B10
+ * time, in order: the train manager cart tick, mob collision, block crash, crash detection,
+ * train collision resolution, the train watcher, the motion governor, boost rails, rail braking
+ * and link sync. Averages and per-tick peaks are logged every {@code perfSampleEveryTicks} ticks
+ * while {@code perfDebug} is on, and {@code /ooperf} reports the same window on demand.
  */
 public final class PhaseBProfiler {
 
@@ -83,23 +27,43 @@ public final class PhaseBProfiler {
     public static final int B5_COLLISION_RESOLVE    = 4;
     public static final int B6_TRAIN_WATCHER        = 5;
     public static final int B7_GOVERNOR             = 6;
-    private static final int SECTION_COUNT          = 7;
+    public static final int B8_BOOST                = 7;
+    public static final int B9_RAIL_BRAKE           = 8;
+    public static final int B10_LINK_SYNC           = 9;
+    private static final int SECTION_COUNT          = 10;
 
     private static final String[] NAMES = {
         "B1:TrainMgr", "B2:MobCol", "B3:BlkCrash", "B4:CrashDet",
-        "B5:ColRes", "B6:Watcher", "B7:Governor"
+        "B5:ColRes", "B6:Watcher", "B7:Governor",
+        "B8:Boost", "B9:RailBrake", "B10:LinkSync"
     };
 
     // Rolling accumulators over the sample window
     private static final long[] sumNs  = new long[SECTION_COUNT];
+    /** Accumulated nanoseconds over active ticks only (ticks with carts &gt; 0). */
+    private static final long[] activeSumNs = new long[SECTION_COUNT];
     private static final long[] peakNs = new long[SECTION_COUNT];
 
     // Per-tick scratch (accumulated across all carts/levels within one tick)
     private static final long[] tickNs = new long[SECTION_COUNT];
 
     private static int samples;
+    /** Ticks in the current window that had at least one tracked cart. */
+    private static int activeSamples;
+    /** Latest cart and train counts; deliberately not cleared by {@link #reset()}. */
     private static int lastCartCount;
     private static int lastTrainCount;
+    /** Highest cart and train counts seen in the current window. */
+    private static int maxCartCount;
+    private static int maxTrainCount;
+    /** Number of periodic summaries logged so far (test seam). */
+    private static int summariesEmitted;
+    /** True once an idle line was logged and no active window has occurred since. */
+    private static boolean idleLogged;
+
+    private static final String PREFIX = "[OO Perf] ";
+    private static final int MAX_LINE = 120;
+    private static final int MAX_SECTION_LINES = 5;
 
     /** Call once at the start of each server tick. */
     public static void beginTick() {
@@ -118,55 +82,135 @@ public final class PhaseBProfiler {
     public static void endTick(int cartCount, int trainCount) {
         lastCartCount = cartCount;
         lastTrainCount = trainCount;
+        if (cartCount > maxCartCount) maxCartCount = cartCount;
+        if (trainCount > maxTrainCount) maxTrainCount = trainCount;
+        boolean active = cartCount > 0;
         for (int i = 0; i < SECTION_COUNT; i++) {
             sumNs[i] += tickNs[i];
+            if (active) activeSumNs[i] += tickNs[i];
             if (tickNs[i] > peakNs[i]) peakNs[i] = tickNs[i];
         }
         samples++;
+        if (active) activeSamples++;
 
         int interval = MinecartOverhaulConfig.PERF_SAMPLE_EVERY_TICKS.get();
         if (samples >= interval) {
-            printSummary();
+            if (activeSamples == 0) {
+                if (!idleLogged) {
+                    idleLogged = true;
+                    LOGGER.info("{}idle, no carts tracked ({} ticks)", PREFIX, samples);
+                }
+            } else {
+                idleLogged = false;
+                LOGGER.info("{}{}", PREFIX, buildSummary());
+                summariesEmitted++;
+            }
             reset();
         }
     }
 
-    private static void reset() {
+    /** Clears every accumulator and the sample window; the latest cart/train counts are kept. */
+    public static void reset() {
         for (int i = 0; i < SECTION_COUNT; i++) {
             sumNs[i] = 0;
+            activeSumNs[i] = 0;
             peakNs[i] = 0;
+            tickNs[i] = 0;
         }
         samples = 0;
+        activeSamples = 0;
+        maxCartCount = 0;
+        maxTrainCount = 0;
+    }
+
+    /** Number of periodic summaries logged since startup (test seam). */
+    public static int summariesEmitted() {
+        return summariesEmitted;
     }
 
     /**
      * Take an immediate snapshot of the current profiler state and log it.
      * Does NOT reset the accumulators — can be called at any time without
      * disrupting the normal sample window.
-     * <p>
-     * Useful for on-demand diagnostics (e.g. triggered by a chat command
-     * or server console).
+     *
+     * @return the summary string, or {@code null} when no samples were collected yet
      */
-    public static void snapshot() {
-        if (samples == 0) {
-            LOGGER.info("[OO Perf] No samples collected yet");
-            return;
-        }
-        LOGGER.info("[OO Perf] SNAPSHOT ({} ticks):", samples);
-        printSummary();
+    public static String snapshot() {
+        if (samples == 0) return null;
+        String summary = "SNAPSHOT: " + buildSummary();
+        LOGGER.info("{}{}", PREFIX, summary);
+        return summary;
     }
 
-    private static void printSummary() {
-        if (samples == 0) return;
+    /**
+     * Compact, chat-sized report of the current window: a header, up to five non-zero
+     * sections sorted by per-active-tick average, then a total. Every line carries the
+     * {@code [OO Perf] } prefix and is at most 120 characters. Does not log or reset.
+     *
+     * @return the lines, or an empty list when no samples were collected yet
+     */
+    public static List<String> snapshotLines() {
+        List<String> lines = new ArrayList<>();
+        if (samples == 0) return lines;
+
+        lines.add(clamp(PREFIX + "ticks=" + samples + " (window " + window() + ") active=" + activeSamples
+                + " carts=last " + lastCartCount + ", max " + maxCartCount
+                + " trains=last " + lastTrainCount + ", max " + maxTrainCount));
+
+        if (activeSamples == 0) {
+            lines.add(PREFIX + "no carts tracked in this window");
+            return lines;
+        }
+
+        long[] avg = new long[SECTION_COUNT];
+        long total = 0;
+        List<Integer> order = new ArrayList<>();
+        for (int i = 0; i < SECTION_COUNT; i++) {
+            avg[i] = activeSumNs[i] / activeSamples;
+            total += avg[i];
+            if (avg[i] > 0) order.add(i);
+        }
+        order.sort((x, y) -> Long.compare(avg[y], avg[x]));
+
+        for (int n = 0; n < order.size() && n < MAX_SECTION_LINES; n++) {
+            int i = order.get(n);
+            StringBuilder sb = new StringBuilder(PREFIX).append(NAMES[i]).append(' ');
+            appendMs(sb, avg[i]);
+            sb.append(" ms avg, ");
+            appendPeakMs(sb, peakNs[i]);
+            sb.append(" ms peak");
+            lines.add(clamp(sb.toString()));
+        }
+
+        StringBuilder sb = new StringBuilder(PREFIX).append("total ");
+        appendMs(sb, total);
+        sb.append(" ms per active tick");
+        lines.add(clamp(sb.toString()));
+        return lines;
+    }
+
+    private static int window() {
+        return MinecartOverhaulConfig.PERF_SAMPLE_EVERY_TICKS.get();
+    }
+
+    private static String clamp(String line) {
+        return line.length() <= MAX_LINE ? line : line.substring(0, MAX_LINE);
+    }
+
+    private static String buildSummary() {
+        if (samples == 0) return null;
 
         long worstPeak = 0;
         int worstIdx = 0;
         long totalAvgNs = 0;
 
-        StringBuilder sb = new StringBuilder(300);
-        sb.append("carts=").append(lastCartCount)
-          .append(" trains=").append(lastTrainCount)
-          .append(" |");
+        StringBuilder sb = new StringBuilder(480);
+        sb.append("ticks=").append(samples)
+          .append(" (window ").append(window()).append(')')
+          .append(" active=").append(activeSamples)
+          .append(" carts=last ").append(lastCartCount).append(", max ").append(maxCartCount)
+          .append(" trains=last ").append(lastTrainCount).append(", max ").append(maxTrainCount)
+          .append(" | avg/peak(ms):");
 
         for (int i = 0; i < SECTION_COUNT; i++) {
             long avgNs = sumNs[i] / samples;
@@ -186,7 +230,30 @@ public final class PhaseBProfiler {
         appendMs(sb, totalAvgNs);
         sb.append(" worst=").append(NAMES[worstIdx]);
 
-        LOGGER.info("[OO Perf] {}", sb);
+        if (activeSamples > 0) {
+            long activeTotal = 0;
+            sb.append(" | per-active-tick avg(ms):");
+            for (int i = 0; i < SECTION_COUNT; i++) {
+                long avgNs = activeSumNs[i] / activeSamples;
+                activeTotal += avgNs;
+                sb.append(' ').append(NAMES[i]).append('=');
+                appendMs(sb, avgNs);
+            }
+            sb.append(" total=");
+            appendMs(sb, activeTotal);
+        }
+
+        return sb.toString();
+    }
+
+    /** Peaks of a millisecond or more get one decimal place, smaller ones three. */
+    private static void appendPeakMs(StringBuilder sb, long ns) {
+        if (ns < 1_000_000L) {
+            appendMs(sb, ns);
+            return;
+        }
+        long tenths = (ns + 50_000L) / 100_000L;
+        sb.append(tenths / 10).append('.').append(tenths % 10);
     }
 
     /** Append nanoseconds formatted as milliseconds (3 decimal places). */

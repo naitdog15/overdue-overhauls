@@ -1,5 +1,6 @@
 package com.temog.notminelegacy.overdueoverhauls.minecart;
 
+import com.temog.notminelegacy.overdueoverhauls.minecart.cargo.CargoRules;
 import com.temog.notminelegacy.overdueoverhauls.minecart.entity.BlastFurnaceMinecartEntity;
 import com.temog.notminelegacy.overdueoverhauls.minecart.entity.OOChestMinecart;
 import com.temog.notminelegacy.overdueoverhauls.minecart.entity.OOFurnaceMinecart;
@@ -26,10 +27,8 @@ import java.util.List;
  * <table>
  *   <tr><td>Non-running BF cart</td><td>6.0</td><td>heaviest — cold blast furnace</td></tr>
  *   <tr><td>Running BF cart</td><td>3.0</td><td>lighter when fueled</td></tr>
- *   <tr><td>Loaded furnace cart</td><td>5.0</td><td>items in container — heaviest dead weight</td></tr>
+ *   <tr><td>Furnace cart</td><td>1.5</td><td>non-engine smelting wagon</td></tr>
  *   <tr><td>TNT cart</td><td>4.0</td><td>packed explosives</td></tr>
- *   <tr><td>Idle furnace cart</td><td>3.5</td><td>cold empty engine</td></tr>
- *   <tr><td>Running furnace cart</td><td>2.0</td><td>fueled smelting apparatus</td></tr>
  *   <tr><td>Command block cart</td><td>3.0</td><td>tech machinery</td></tr>
  *   <tr><td>Spawner cart</td><td>3.0</td><td>magical cage</td></tr>
  *   <tr><td>Chest cart</td><td>2.5</td><td>reinforced storage</td></tr>
@@ -49,17 +48,17 @@ public final class CartMass {
     private static final double TARE_CHEST         = 2.5;
     private static final double TARE_COMMAND_BLOCK  = 3.0;
     private static final double TARE_SPAWNER       = 3.0;
-    private static final double TARE_FURNACE_RUNNING = 2.0;
-    private static final double TARE_FURNACE_LOADED  = 5.0;
-    private static final double TARE_FURNACE_IDLE    = 3.5;
+    // non-engine smelting wagon; lightest container cart so a BF can pull furnaces + hopper + chest;
+    // cargo adds 0.002/item via getCargoMass
+    private static final double TARE_FURNACE       = 1.5;
     private static final double TARE_TNT             = 4.0;
     private static final double TARE_BF_RUNNING      = 3.0;
     private static final double TARE_BF_IDLE         = 6.0;
     private static final double TARE_UNKNOWN       = 1.5;
 
     /**
-     * Mass contribution per filled item slot in a container cart.
-     * A full chest (27 slots × 64 items) → 27 × 64 × 0.002 = 3.456 extra mass.
+     * Mass contribution per item in a container cart (every item counts, not every
+     * filled slot).  A full chest (27 slots × 64 items) → 27 × 64 × 0.002 = 3.456 extra mass.
      */
     private static final double CARGO_MASS_PER_ITEM = 0.002;
 
@@ -99,10 +98,7 @@ public final class CartMass {
             return bf.isFueled() ? TARE_BF_RUNNING : TARE_BF_IDLE;
         }
         if (cart instanceof OOTNTMinecart)          return TARE_TNT;
-        if (cart instanceof OOFurnaceMinecart fm) {
-            if (fm.isPushFueled()) return TARE_FURNACE_RUNNING;
-            return fm.isEmpty() ? TARE_FURNACE_IDLE : TARE_FURNACE_LOADED;
-        }
+        if (cart instanceof OOFurnaceMinecart) return TARE_FURNACE;
         if (cart instanceof OOCommandBlockMinecart) return TARE_COMMAND_BLOCK;
         if (cart instanceof OOSpawnerMinecart)      return TARE_SPAWNER;
         if (cart instanceof OOChestMinecart)        return TARE_CHEST;
@@ -116,6 +112,10 @@ public final class CartMass {
      * adds {@link #CARGO_MASS_PER_ITEM} to the cart's total.
      */
     private static double getCargoMass(AbstractMinecart cart) {
+        // The open-top cargo hold (OORideableMinecart is not a Container, so nothing is counted twice).
+        if (cart instanceof OORideableMinecart rideable) {
+            return CargoRules.enabled() ? rideable.getCargo().mass() : 0;
+        }
         if (!(cart instanceof Container container)) return 0;
         double mass = 0;
         for (int i = 0; i < container.getContainerSize(); i++) {

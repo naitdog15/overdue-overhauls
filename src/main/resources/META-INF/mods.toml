@@ -74,7 +74,7 @@ side="BOTH"
 [[dependencies.overdueoverhauls]]
 modId="tidalaccord"
 mandatory=false
-versionRange="[${mod_version},)"
+versionRange="[1,)"
 ordering="AFTER"
 side="BOTH"
 

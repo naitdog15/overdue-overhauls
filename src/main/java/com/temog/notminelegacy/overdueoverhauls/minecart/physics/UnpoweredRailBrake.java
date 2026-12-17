@@ -2,13 +2,13 @@ package com.temog.notminelegacy.overdueoverhauls.minecart.physics;
 
 import com.temog.notminelegacy.overdueoverhauls.minecart.MinecartOverhaulConfig;
 import com.temog.notminelegacy.overdueoverhauls.minecart.TrainManager;
+import net.minecraft.nbt.CompoundTag;
 import net.minecraft.world.entity.vehicle.AbstractMinecart;
 import net.minecraft.world.phys.Vec3;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 
 import java.util.HashMap;
-import java.util.List;
 import java.util.Map;
 import java.util.UUID;
 
@@ -54,6 +54,25 @@ public final class UnpoweredRailBrake {
             return;
         }
 
+        // This pass deliberately removes speed (brake / hold): tell the governor
+        // not to restore it.
+        MotionGovernorFinalizer.markHardDecel(cart);
+
+        // Station brake: also bleed this cart's stored cruise target, so the
+        // cruise lock cannot re-accelerate the cart against the brake. This
+        // pass runs once per cart per tick, i.e. on every cart of the train.
+        CompoundTag data = cart.getPersistentData();
+        float cruise = data.getFloat(TrainManager.CRUISE_SPEED);
+        if (cruise > 0f) {
+            double cruiseBleed = MinecartOverhaulConfig.UNPOWERED_BRAKE_COEFF.get() / 400.0;
+            cruise = (float) Math.max(0.0, cruise - cruiseBleed);
+            if (cruise <= 0.001f) {
+                cruise = 0f;
+                data.putBoolean(TrainManager.CRUISE_ACTIVE, false);
+            }
+            data.putFloat(TrainManager.CRUISE_SPEED, cruise);
+        }
+
         Vec3 motion = cart.getDeltaMovement();
         double hSpeed = Math.sqrt(motion.x * motion.x + motion.z * motion.z);
 
@@ -81,7 +100,16 @@ public final class UnpoweredRailBrake {
                                 String.format("%.2f", cart.getZ()));
                     }
                 } else {
-                    cart.setPos(locked.x, cart.getY(), locked.z);
+                    double dx = cart.getX() - locked.x;
+                    double dz = cart.getZ() - locked.z;
+                    double drift2 = dx * dx + dz * dz;
+                    if (drift2 >= 0.25) {
+                        // Moved far (pushed / teleported): re-lock here, no snap back
+                        LOCKED_POSITIONS.put(id, cart.position());
+                    } else if (drift2 >= 1e-6) {
+                        cart.setPos(locked.x, cart.getY(), locked.z);
+                    }
+                    // else: already in place — skip setPos
                 }
             } else {
                 LOCKED_POSITIONS.remove(id);
@@ -111,5 +139,22 @@ public final class UnpoweredRailBrake {
                     cart.getStringUUID().substring(0, 8),
                     String.format("%.2f", hSpeed * 20.0), String.format("%.2f", newSpeed * 20.0));
         }
+    }
+
+    /** {@code true} while any cart still holds a position lock that a tick pass must release. */
+    public static boolean hasLocks() {
+        return !LOCKED_POSITIONS.isEmpty();
+    }
+
+    // ── Cleanup ────────────────────────────────────────────────────────
+
+    /** Forget the position lock for a cart that was removed or unloaded. */
+    public static void remove(UUID id) {
+        LOCKED_POSITIONS.remove(id);
+    }
+
+    /** Clear all brake state (server shutdown / world switch). */
+    public static void clearAll() {
+        LOCKED_POSITIONS.clear();
     }
 }

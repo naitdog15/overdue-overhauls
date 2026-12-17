@@ -1,0 +1,12 @@
+{
+  "type": "minecraft:crafting_shapeless",
+  "category": "misc",
+  "ingredients": [
+    { "item": "minecraft:blast_furnace" },
+    { "item": "minecraft:minecart" }
+  ],
+  "result": {
+    "item": "overdueoverhauls:blast_furnace_minecart",
+    "count": 1
+  }
+}

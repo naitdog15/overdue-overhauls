@@ -5,13 +5,16 @@ import com.temog.notminelegacy.overdueoverhauls.minecart.CrashHandler;
 import com.temog.notminelegacy.overdueoverhauls.minecart.TrainCollisionResolver;
 import com.temog.notminelegacy.overdueoverhauls.minecart.TrainManager;
 import com.temog.notminelegacy.overdueoverhauls.minecart.TrainWatcher;
+import com.temog.notminelegacy.overdueoverhauls.minecart.entity.BlastFurnaceMinecartEntity;
 import com.temog.notminelegacy.overdueoverhauls.minecart.GravityCoordinator;
 import com.temog.notminelegacy.overdueoverhauls.minecart.MinecartOverhaulConfig;
 import com.temog.notminelegacy.overdueoverhauls.minecart.PhaseBProfiler;
 import com.temog.notminelegacy.overdueoverhauls.minecart.physics.MotionGovernorFinalizer;
 import com.temog.notminelegacy.overdueoverhauls.minecart.physics.TrainBoostState;
+import com.temog.notminelegacy.overdueoverhauls.minecart.physics.TrainPhysicsManager;
 import com.temog.notminelegacy.overdueoverhauls.minecart.physics.UnpoweredRailBrake;
 import com.temog.notminelegacy.overdueoverhauls.minecart.network.MinecartNetwork;
+import com.temog.notminelegacy.overdueoverhauls.minecart.network.TrainMotionStream;
 
 import net.minecraft.server.level.ServerLevel;
 import net.minecraft.world.entity.Entity;
@@ -19,6 +22,7 @@ import net.minecraft.world.entity.vehicle.AbstractMinecart;
 import net.minecraftforge.event.TickEvent;
 import net.minecraftforge.event.entity.EntityJoinLevelEvent;
 import net.minecraftforge.event.entity.EntityLeaveLevelEvent;
+import net.minecraftforge.event.server.ServerStoppedEvent;
 import net.minecraftforge.eventbus.api.SubscribeEvent;
 import net.minecraftforge.fml.common.Mod;
 
@@ -42,7 +46,9 @@ public final class MinecartTickHandler {
 
     /** Ticks between forced link re-syncs to all clients. */
     private static final int LINK_RESYNC_INTERVAL = 40; // 2 seconds
-    private static int resyncCounter = 0;
+
+    /** Last observed value of {@code perfDebug}; the profiler resets when it flips on. */
+    private static boolean lastPerfDebug = false;
 
     /** Reusable per-level cart list — cleared each level iteration. */
     private static final List<AbstractMinecart> ALL_CARTS = new ArrayList<>();
@@ -52,12 +58,23 @@ public final class MinecartTickHandler {
 
     private MinecartTickHandler() {}
 
+    /**
+     * {@code true} for every cart the OO tick pipeline drives: the OO
+     * replacement carts plus the custom Blast Furnace cart.
+     * {@link MinecartReplacementHandler#isOOMinecart} is intentionally left
+     * unchanged because it also gates replacement and interaction.
+     */
+    public static boolean isOOTicked(AbstractMinecart cart) {
+        return MinecartReplacementHandler.isOOMinecart(cart)
+                || cart instanceof BlastFurnaceMinecartEntity;
+    }
+
     @SubscribeEvent
     public static void onEntityJoinLevel(EntityJoinLevelEvent event) {
         if (event.getLevel().isClientSide()) return;
         if (!(event.getLevel() instanceof ServerLevel level)) return;
         if (!(event.getEntity() instanceof AbstractMinecart cart)) return;
-        if (!MinecartReplacementHandler.isOOMinecart(cart)) return;
+        if (!isOOTicked(cart)) return;
 
         TRACKED_OO_CART_IDS
                 .computeIfAbsent(level.dimension(), key -> new HashSet<>())
@@ -78,13 +95,48 @@ public final class MinecartTickHandler {
             }
         }
 
-        // Eagerly evict governor state so the UUID slot is freed immediately
-        // rather than waiting for the 200-tick GC sweep.
-        MotionGovernorFinalizer.remove(cart.getUUID());
+        // Eagerly evict per-cart state so the UUID slot is freed immediately
+        // rather than waiting for the GC sweeps. Runs for every minecart, not
+        // only tracked ones.
+        java.util.UUID uuid = cart.getUUID();
+        // Cart overload: also clears the holder field on OO carts (a re-added instance,
+        // e.g. a mod dimension transfer, must not keep governor history).
+        MotionGovernorFinalizer.remove(cart);
+        UnpoweredRailBrake.remove(uuid);
+        TrainBoostState.remove(uuid);
+        // Decides by removal reason (unload keeps links, destruction unlinks).
+        TrainManager.onCartRemoved(cart);
+    }
+
+    /** Drops every piece of static OO minecart state when the server stops. */
+    @SubscribeEvent
+    public static void onServerStopped(ServerStoppedEvent event) {
+        TRACKED_OO_CART_IDS.clear();
+        ALL_CARTS.clear();
+        lastPerfDebug = false;
+        PhaseBProfiler.reset();
+
+        TrainManager.resetAll();
+        TrainWatcher.resetAll();
+        GravityCoordinator.resetAll();
+        com.temog.notminelegacy.overdueoverhauls.minecart.entity.RailWalker.clearAll();
+
+        MotionGovernorFinalizer.clearAll();
+        TrainBoostState.clearAll();
+        TrainPhysicsManager.clearCache();
+        UnpoweredRailBrake.clearAll();
+        com.temog.notminelegacy.overdueoverhauls.minecart.physics.PushContacts.clearAll();
     }
 
     @SubscribeEvent
     public static void onServerTick(TickEvent.ServerTickEvent event) {
+        // Start of tick: drop last tick's per-tick lists so entity-tick-phase
+        // readers never see stale data.
+        if (event.phase == TickEvent.Phase.START) {
+            TrainManager.clearTickCaches();
+            GravityCoordinator.clearTickCaches();
+            return;
+        }
         if (event.phase != TickEvent.Phase.END) return;
 
         var server = net.minecraftforge.server.ServerLifecycleHooks.getCurrentServer();
@@ -97,16 +149,18 @@ public final class MinecartTickHandler {
 
         // ── Profiling setup ──────────────────────────────────────────
         boolean perf = MinecartOverhaulConfig.PERF_DEBUG.get();
+        if (perf && !lastPerfDebug) PhaseBProfiler.reset();
+        lastPerfDebug = perf;
         if (perf) PhaseBProfiler.beginTick();
         int totalCarts = 0;
         int totalTrains = 0;
 
-        resyncCounter++;
-        boolean doLinkResync = (resyncCounter % LINK_RESYNC_INTERVAL == 0);
-
         for (ServerLevel level : server.getAllLevels()) {
             Set<Integer> trackedIds = TRACKED_OO_CART_IDS.get(level.dimension());
-            if (trackedIds == null || trackedIds.isEmpty()) continue;
+            if (trackedIds == null || trackedIds.isEmpty()) {
+                TrainMotionStream.onLevelIdle(level);
+                continue;
+            }
 
             ALL_CARTS.clear();
             int trainCountEst = 0;
@@ -121,11 +175,32 @@ public final class MinecartTickHandler {
                 Entity entity = level.getEntity(entityId);
                 if (!(entity instanceof AbstractMinecart cart)
                         || !cart.isAlive()
-                        || !MinecartReplacementHandler.isOOMinecart(cart)) {
+                        || !isOOTicked(cart)) {
                     trackedIds.remove(entityId);
                     continue;
                 }
 
+                // Carts in chunks that are not entity-ticking stay tracked but idle.
+                if (!level.isPositionEntityTicking(cart.blockPosition())) continue;
+
+                ALL_CARTS.add(cart);
+
+                // Count leads/solo carts for train count estimate;
+                // detect whether any trains exist for batch early-out.
+                if (!TrainManager.hasFrontLink(cart)) {
+                    trainCountEst++;
+                }
+                if (!hasTrains && TrainManager.hasBackLink(cart)) {
+                    hasTrains = true;
+                }
+            }
+
+            // Snapshot all inputs before any train member can write Phase-B drive intent.
+            List<AbstractMinecart> orderedCarts = TrainManager.prepareTrainForces(ALL_CARTS);
+            ALL_CARTS.clear();
+            ALL_CARTS.addAll(orderedCarts);
+            for (AbstractMinecart cart : orderedCarts) {
+                if (!cart.isAlive()) continue;
                 if (perf) {
                     long t0 = System.nanoTime();
                     TrainManager.onMinecartTick(cart);
@@ -149,15 +224,20 @@ public final class MinecartTickHandler {
                     CrashHandler.tickCrashDetection(cart);
                 }
 
-                ALL_CARTS.add(cart);
+            }
 
-                // Count leads/solo carts for train count estimate;
-                // detect whether any trains exist for batch early-out.
-                if (TrainManager.getFrontLink(cart) == null) {
-                    trainCountEst++;
-                }
-                if (!hasTrains && TrainManager.getBackLink(cart) != null) {
-                    hasTrains = true;
+            // Destruction during the loop above (crash handling) leaves dead carts in
+            // the list; they must never reach the later passes.
+            if (ALL_CARTS.removeIf(c -> !c.isAlive())) {
+                trainCountEst = 0;
+                hasTrains = false;
+                for (AbstractMinecart cart : ALL_CARTS) {
+                    if (!TrainManager.hasFrontLink(cart)) {
+                        trainCountEst++;
+                    }
+                    if (!hasTrains && TrainManager.hasBackLink(cart)) {
+                        hasTrains = true;
+                    }
                 }
             }
 
@@ -187,41 +267,53 @@ public final class MinecartTickHandler {
 
             // ── Boost state update: streak tracking + brake hold detection ──
             // Runs after TrainWatcher so train structure is final this tick.
-            TrainBoostState.updateAll(ALL_CARTS, serverTick);
+            if (perf) {
+                long t0 = System.nanoTime();
+                TrainBoostState.updateAll(ALL_CARTS, serverTick);
+                PhaseBProfiler.addNanos(PhaseBProfiler.B8_BOOST, System.nanoTime() - t0);
+            } else {
+                TrainBoostState.updateAll(ALL_CARTS, serverTick);
+            }
 
             // ── Unpowered rail braking: strong deceleration / hold ──
             // Runs before governor so reduced speed is what the governor sees.
-            for (AbstractMinecart cart : ALL_CARTS) {
-                UnpoweredRailBrake.tick(cart);
+            // Skipped when no train is in brake-hold and no position lock is pending release:
+            // the per-cart body would only no-op in that case.
+            if (TrainBoostState.anyBrakeHold() || UnpoweredRailBrake.hasLocks()) {
+                long t0 = perf ? System.nanoTime() : 0L;
+                for (AbstractMinecart cart : ALL_CARTS) {
+                    if (!cart.isAlive()) continue;
+                    UnpoweredRailBrake.tick(cart);
+                }
+                if (perf) PhaseBProfiler.addNanos(PhaseBProfiler.B9_RAIL_BRAKE, System.nanoTime() - t0);
             }
 
             // ── Motion Governor Finalizer: single-writer speed/accel clamp ──
             // Runs AFTER all other Phase-B systems have written velocity.
             MotionGovernorFinalizer.beginFinalize();
-            if (perf) {
-                for (AbstractMinecart cart : ALL_CARTS) {
-                    long t0 = System.nanoTime();
-                    MotionGovernorFinalizer.finalize(cart);
-                    PhaseBProfiler.addNanos(PhaseBProfiler.B7_GOVERNOR, System.nanoTime() - t0);
-                }
-            } else {
-                for (AbstractMinecart cart : ALL_CARTS) {
-                    MotionGovernorFinalizer.finalize(cart);
-                }
-            }
+            long solveStart = perf ? System.nanoTime() : 0L;
+            TrainManager.solveTrains(ALL_CARTS);
+            if (perf) PhaseBProfiler.addNanos(PhaseBProfiler.B7_GOVERNOR, System.nanoTime() - solveStart);
+
+            // ── Train motion stream: one tick-stamped sample per moving train, after the whole solve ──
+            TrainMotionStream.onTickEnd(level, ALL_CARTS, serverTick);
 
             totalCarts += ALL_CARTS.size();
             totalTrains += trainCountEst;
 
-            // ── Periodic link resync: re-send link state for every linked cart
-            //    to keep client-side cache in sync with server truth. ──
-            if (doLinkResync) {
+            // ── Periodic link resync: safety net that re-sends link state for linked
+            //    carts, staggered per cart so the whole world never bursts on one tick.
+            //    Skipped when the level has no players (nobody to receive it). ──
+            if (!level.players().isEmpty()) {
+                long t0 = perf ? System.nanoTime() : 0L;
                 for (AbstractMinecart cart : ALL_CARTS) {
-                    if (TrainManager.getBackLink(cart) != null
-                            || TrainManager.getFrontLink(cart) != null) {
+                    if (!cart.isAlive()) continue;
+                    if ((cart.getId() + serverTick) % LINK_RESYNC_INTERVAL != 0) continue;
+                    if (TrainManager.hasBackLink(cart) || TrainManager.hasFrontLink(cart)) {
                         MinecartNetwork.sendLinkSync(cart);
                     }
                 }
+                if (perf) PhaseBProfiler.addNanos(PhaseBProfiler.B10_LINK_SYNC, System.nanoTime() - t0);
             }
         }
 

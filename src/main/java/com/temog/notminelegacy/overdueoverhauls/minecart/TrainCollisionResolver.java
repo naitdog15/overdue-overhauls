@@ -1,7 +1,16 @@
 package com.temog.notminelegacy.overdueoverhauls.minecart;
 
+import com.temog.notminelegacy.overdueoverhauls.minecart.network.MinecartNetwork;
+import com.temog.notminelegacy.overdueoverhauls.minecart.physics.MotionGovernorFinalizer;
+import com.temog.notminelegacy.overdueoverhauls.minecart.physics.PushContacts;
 import net.minecraft.core.BlockPos;
 import net.minecraft.core.Direction;
+import net.minecraft.nbt.CompoundTag;
+import net.minecraft.nbt.IntArrayTag;
+import net.minecraft.nbt.Tag;
+import net.minecraft.sounds.SoundEvents;
+import net.minecraft.sounds.SoundSource;
+import net.minecraft.util.Mth;
 import net.minecraft.world.entity.vehicle.AbstractMinecart;
 import net.minecraft.world.level.Level;
 import net.minecraft.world.level.block.BaseRailBlock;
@@ -51,12 +60,8 @@ public final class TrainCollisionResolver {
      */
     private static final double MIN_SEPARATION = 1.1;
 
-    /**
-     * Hard overlap threshold — if carts are closer than this, positional
-     * snap is applied immediately regardless of physics.  Prevents the
-     * "sitting inside" glitch.
-     */
-    private static final double HARD_OVERLAP = 0.6;
+    /** Linked pairs with at least this vertical offset are on a slope and are skipped by the horizontal overlap resolver. */
+    private static final double LINKED_SLOPE_DY = 0.75;
 
     /**
      * Maximum repulsion velocity that can be added in a single tick
@@ -75,6 +80,43 @@ public final class TrainCollisionResolver {
      * with the strength disparity.
      */
     private static final double RESTITUTION_RANGE = 0.35;
+
+    /** Ticks during which the same cart pair cannot initiate a second crash. */
+    private static final long PAIR_CRASH_COOLDOWN_TICKS = 10L;
+
+    // ─── Transient state (server thread only; reset via clearAll) ─────
+
+    /** Pair key (min id, max id) -> game time of the last crash. */
+    private static final Map<Long, Long> PAIR_CRASH_TICK = new HashMap<>();
+
+    /** Ticks during which the same unlinked pair cannot bump (clang + shake) twice. */
+    private static final long BUMP_COOLDOWN_TICKS = 6L;
+
+    /** Smallest closing speed (b/s) of a sub-crash bump. */
+    private static final double BUMP_MIN_SPEED_BPS = 6.0;
+
+    /** Pair key (min id, max id) -> game time of the last bump. */
+    private static final Map<Long, Long> PAIR_BUMP_TICK = new HashMap<>();
+
+    /** Unlinked pairs already resolved on {@link #resolvedPairsTick}. */
+    private static final Set<Long> RESOLVED_PAIRS = new HashSet<>();
+    private static long resolvedPairsTick = Long.MIN_VALUE;
+
+    /** Drop all transient state (server stop). */
+    public static void clearAll() {
+        VISITED.clear();
+        PAIR_CRASH_TICK.clear();
+        PAIR_BUMP_TICK.clear();
+        RESOLVED_PAIRS.clear();
+        resolvedPairsTick = Long.MIN_VALUE;
+        PushContacts.clearAll();
+    }
+
+    private static long pairKey(AbstractMinecart a, AbstractMinecart b) {
+        int lo = Math.min(a.getId(), b.getId());
+        int hi = Math.max(a.getId(), b.getId());
+        return ((long) lo << 32) | (hi & 0xFFFFFFFFL);
+    }
 
     // ─── Public API ────────────────────────────────────────────────────
 
@@ -104,10 +146,25 @@ public final class TrainCollisionResolver {
      * Check whether two carts are linked neighbours in the same train.
      */
     public static boolean areLinked(AbstractMinecart a, AbstractMinecart b) {
-        UUID aBack = TrainManager.getBackLink(a);
-        UUID aFront = TrainManager.getFrontLink(a);
+        CompoundTag data = a.getPersistentData();
         UUID bId = b.getUUID();
-        return bId.equals(aBack) || bId.equals(aFront);
+        long msb = bId.getMostSignificantBits();
+        long lsb = bId.getLeastSignificantBits();
+        return tagIsUuid(data.get(TrainManager.BACK_LINK), msb, lsb)
+                || tagIsUuid(data.get(TrainManager.FRONT_LINK), msb, lsb);
+    }
+
+    /**
+     * Allocation-free {@code tag == putUUID(uuid)} test: an {@link IntArrayTag} of length 4
+     * holding the UUID halves.  A missing or malformed tag never matches (as
+     * {@code hasUUID} gates {@code getUUID} to null in {@link TrainManager}).
+     */
+    private static boolean tagIsUuid(Tag tag, long msb, long lsb) {
+        if (!(tag instanceof IntArrayTag ia)) return false;
+        int[] v = ia.getAsIntArray();
+        return v.length == 4
+                && v[0] == (int) (msb >> 32) && v[1] == (int) msb
+                && v[2] == (int) (lsb >> 32) && v[3] == (int) lsb;
     }
 
     /**
@@ -116,12 +173,31 @@ public final class TrainCollisionResolver {
      */
     public static void resolveUnlinkedPair(AbstractMinecart self,
                                             AbstractMinecart other) {
+        if (!self.isAlive() || !other.isAlive()) return;
+        if (self.noPhysics || other.noPhysics) return;
+        if (self.isPassengerOfSameVehicle(other)) return;
+        if (Math.abs(self.getY() - other.getY()) >= 1.0) return;
+
+        // Both carts' push() call this for the same contact: resolve each pair once per tick.
+        long now = self.level().getGameTime();
+        if (now != resolvedPairsTick) {
+            RESOLVED_PAIRS.clear();
+            resolvedPairsTick = now;
+        }
+        if (!RESOLVED_PAIRS.add(pairKey(self, other))) return;
+
         double dx = other.getX() - self.getX();
         double dz = other.getZ() - self.getZ();
         double dist = Math.sqrt(dx * dx + dz * dz);
 
         if (dist >= MIN_SEPARATION) return;
-        resolveOverlap(self, other, dx, dz, dist);
+        // Unchained pushing: a slow touch joins a push group (no snap, no bounce); a pair already in contact is
+        // left to the group. Fast touches (bump / crash) fall through unchanged.
+        if (PushContacts.handlePair(self, other)) return;
+        resolveOverlap(self, other, dx, dz, dist, null,
+                MinecartOverhaulConfig.CART_MAX_HEALTH.get(),
+                MinecartOverhaulConfig.BLOCK_CRASH_SPEED_THRESHOLD.get(),
+                MinecartOverhaulConfig.CRASH_DELTA_V_THRESHOLD.get());
     }
 
     // ─── Internals ─────────────────────────────────────────────────────
@@ -130,17 +206,32 @@ public final class TrainCollisionResolver {
         // Two passes: the first may cascade compression down the train
         // (pushing B away from A can push B into C).  The second pass
         // cleans up overlap introduced by the first.
+        // Config reads are hoisted out of the per-pair loop.
+        final double maxHp = MinecartOverhaulConfig.CART_MAX_HEALTH.get();
+        final double crashThreshold = MinecartOverhaulConfig.BLOCK_CRASH_SPEED_THRESHOLD.get();
+        final double bumpDeltaV = MinecartOverhaulConfig.CRASH_DELTA_V_THRESHOLD.get();
+        passes:
         for (int pass = 0; pass < 2; pass++) {
             for (int i = 0; i < train.size() - 1; i++) {
                 AbstractMinecart a = train.get(i);
                 AbstractMinecart b = train.get(i + 1);
 
+                // Linked pair on a slope: the spring measures the 3D gap, and the
+                // horizontal gap legitimately shrinks below MIN_SEPARATION when
+                // spacing is small (S < ~1.56 on a 45-degree incline).  Leave it
+                // to the spring instead of fighting it.
+                if (Math.abs(b.getY() - a.getY()) >= LINKED_SLOPE_DY) continue;
+
                 double dx = b.getX() - a.getX();
                 double dz = b.getZ() - a.getZ();
                 double dist = Math.sqrt(dx * dx + dz * dz);
 
-                if (dist < MIN_SEPARATION) {
-                    resolveOverlap(a, b, dx, dz, dist);
+                double dy = b.getY() - a.getY();
+                if (dist * dist + dy * dy < 1.0 && a.getBoundingBox().intersects(b.getBoundingBox())
+                        && TrainManager.canSnapPair(a, b)) {
+                    if (resolveOverlap(a, b, dx, dz, dist, train, maxHp, crashThreshold, bumpDeltaV)) {
+                        break passes; // a crash executed — the train is broken up
+                    }
                 }
             }
         }
@@ -154,9 +245,21 @@ public final class TrainCollisionResolver {
      * @param dx   b.x - a.x
      * @param dz   b.z - a.z
      * @param dist horizontal distance between centers
+     * @param train the shared train when {@code a}/{@code b} are linked neighbours
+     *              ({@code a} = lower index), or {@code null} for an unlinked pair
+     * @param maxHp          CART_MAX_HEALTH, read once by the caller
+     * @param crashThreshold BLOCK_CRASH_SPEED_THRESHOLD, read once by the caller
+     * @param bumpDeltaV     CRASH_DELTA_V_THRESHOLD, read once by the caller
+     * @return {@code true} if a crash was executed
      */
-    private static void resolveOverlap(AbstractMinecart a, AbstractMinecart b,
-                                        double dx, double dz, double dist) {
+    private static boolean resolveOverlap(AbstractMinecart a, AbstractMinecart b,
+                                        double dx, double dz, double dist,
+                                        List<AbstractMinecart> train,
+                                        double maxHp, double crashThreshold, double bumpDeltaV) {
+        if (!a.isAlive() || !b.isAlive()) return false;
+        // A doomed cart (queued for its staggered break) is frozen: no push, no impulse, no crash.
+        if (CrashHandler.isDoomed(a) || CrashHandler.isDoomed(b)) return false;
+
         // Degenerate case: carts stacked on same spot
         if (dist < 0.01) {
             // Push based on entity ID to get a consistent direction
@@ -169,15 +272,14 @@ public final class TrainCollisionResolver {
         double nx = dx / dist;
         double nz = dz / dist;
 
-        double overlap = MIN_SEPARATION - dist;
+        double overlap = (train == null ? MIN_SEPARATION : 1.0) - dist;
 
         // ── Collision strength per cart ────────────────────────────────
         double massA = CartMass.getCartMass(a);
         double massB = CartMass.getCartMass(b);
 
-        double maxHp = MinecartOverhaulConfig.CART_MAX_HEALTH.get();
-        double healthFracA = Math.max(TrainManager.getHealth(a) / maxHp, 0.1);
-        double healthFracB = Math.max(TrainManager.getHealth(b) / maxHp, 0.1);
+        double healthFracA = Mth.clamp(TrainManager.getHealth(a) / maxHp, 0.1, 1.0);
+        double healthFracB = Mth.clamp(TrainManager.getHealth(b) / maxHp, 0.1, 1.0);
 
         double speedA = TrainManager.getHorizontalSpeed(a) * 20.0; // b/s
         double speedB = TrainManager.getHorizontalSpeed(b) * 20.0;
@@ -201,6 +303,11 @@ public final class TrainCollisionResolver {
         boolean movedA = safeSetPos(a, a.getX() - nx * corrA, a.getY(), a.getZ() - nz * corrA);
         boolean movedB = safeSetPos(b, b.getX() + nx * corrB, b.getY(), b.getZ() + nz * corrB);
 
+        if (train != null) {
+            if (movedA) { TrainManager.noteSpacingSnap(a.getId()); a.hasImpulse = true; }
+            if (movedB) { TrainManager.noteSpacingSnap(b.getId()); b.hasImpulse = true; }
+        }
+
         // If one cart was blocked by a solid wall, transfer its share of
         // the correction to the other cart so the full overlap is resolved.
         if (!movedA && movedB) {
@@ -222,11 +329,15 @@ public final class TrainCollisionResolver {
             // ── High-speed collision crash ─────────────────────────────
             // If the closing speed exceeds the block-crash threshold,
             // trigger the full crash treatment (eject, fling, break).
-            double crashThreshold = MinecartOverhaulConfig.BLOCK_CRASH_SPEED_THRESHOLD.get();
-            if (closingSpeedBps >= crashThreshold) {
-                CrashHandler.onCartCollisionCrash(a, b, closingSpeedBps,
-                        strengthA, strengthB);
-                return; // skip normal impulse — carts are being destroyed
+            if (closingSpeedBps >= crashThreshold && mayInitiateCrash(a, b, train)) {
+                if (CrashHandler.onCartCollisionCrash(a, b, closingSpeedBps,
+                        strengthA, strengthB)) {
+                    PAIR_CRASH_TICK.put(pairKey(a, b), a.level().getGameTime());
+                    return true; // carts are being destroyed — skip the impulse
+                }
+                // Crash suppressed (slope): fall through to the normal clamped impulse.
+            } else if (closingSpeedBps < crashThreshold) {
+                bump(a, b, closingSpeedBps, bumpDeltaV);
             }
 
             // Carts closing in — apply impulse
@@ -248,9 +359,66 @@ public final class TrainCollisionResolver {
             ibX = clampMagnitude(ibX, MAX_REPULSION_BPT);
             ibZ = clampMagnitude(ibZ, MAX_REPULSION_BPT);
 
-            a.setDeltaMovement(velA.x + iaX, velA.y, velA.z + iaZ);
-            b.setDeltaMovement(velB.x + ibX, velB.y, velB.z + ibZ);
+            applyImpulse(a, velA, velA.x + iaX, velA.z + iaZ);
+            applyImpulse(b, velB, velB.x + ibX, velB.z + ibZ);
         }
+        return false;
+    }
+
+    /**
+     * Sub-crash bump between two carts that are not linked to anything: a short clang
+     * and a shake on both, at most once per {@link #BUMP_COOLDOWN_TICKS} per pair.
+     */
+    private static void bump(AbstractMinecart a, AbstractMinecart b, double closingSpeedBps, double deltaVThreshold) {
+        if (closingSpeedBps < Math.max(BUMP_MIN_SPEED_BPS, deltaVThreshold)) return;
+        if (TrainManager.hasFrontLink(a) || TrainManager.hasBackLink(a)
+                || TrainManager.hasFrontLink(b) || TrainManager.hasBackLink(b)) return;
+
+        long now = a.level().getGameTime();
+        Long key = pairKey(a, b);
+        Long last = PAIR_BUMP_TICK.get(key);
+        if (last != null && now - last < BUMP_COOLDOWN_TICKS) return;
+        if (PAIR_BUMP_TICK.size() > 256) {
+            PAIR_BUMP_TICK.values().removeIf(t -> now - t >= BUMP_COOLDOWN_TICKS);
+        }
+        PAIR_BUMP_TICK.put(key, now);
+
+        float volume = (float) Math.min(0.2 + closingSpeedBps / 60.0, 0.6);
+        a.level().playSound(null, (a.getX() + b.getX()) * 0.5, (a.getY() + b.getY()) * 0.5,
+                (a.getZ() + b.getZ()) * 0.5, SoundEvents.ANVIL_LAND, SoundSource.NEUTRAL, volume, 1.4f);
+        float shake = (float) Math.min(closingSpeedBps / 40.0, 0.5);
+        MinecartNetwork.sendShake(a, shake);
+        MinecartNetwork.sendShake(b, shake);
+    }
+
+    /** Set the new horizontal velocity; flag a hard decel for the governor if the cart slowed. */
+    private static void applyImpulse(AbstractMinecart cart, Vec3 old, double newX, double newZ) {
+        cart.setDeltaMovement(newX, old.y, newZ);
+        if (newX * newX + newZ * newZ < old.x * old.x + old.z * old.z) {
+            MotionGovernorFinalizer.markHardDecel(cart);
+        }
+    }
+
+    /**
+     * A pair may start a crash only once per {@link #PAIR_CRASH_COOLDOWN_TICKS}, and a
+     * linked pair may not start one while any cart of its train has a wall crash
+     * counting down (the wall crash will break the train itself).
+     */
+    private static boolean mayInitiateCrash(AbstractMinecart a, AbstractMinecart b,
+                                            List<AbstractMinecart> train) {
+        long now = a.level().getGameTime();
+        Long last = PAIR_CRASH_TICK.get(pairKey(a, b));
+        if (last != null && now - last < PAIR_CRASH_COOLDOWN_TICKS) return false;
+
+        if (train != null) {
+            for (AbstractMinecart c : train) {
+                if (CrashHandler.hasPendingBlockCrash(c)) return false;
+            }
+        }
+        if (PAIR_CRASH_TICK.size() > 256) {
+            PAIR_CRASH_TICK.values().removeIf(t -> now - t >= PAIR_CRASH_COOLDOWN_TICKS);
+        }
+        return true;
     }
 
     // ════════════════════════════════════════════════════════════════════
@@ -275,6 +443,9 @@ public final class TrainCollisionResolver {
                                       double targetX, double targetY, double targetZ) {
         Level level = cart.level();
 
+        // A doomed cart stays where it is until its staggered break.
+        if (CrashHandler.isDoomed(cart)) return false;
+
         // Check all blocks the cart's 0.98-wide footprint covers
         if (!isFootprintBlocked(level, targetX, targetY, targetZ)) {
             cart.setPos(targetX, targetY, targetZ);
@@ -284,7 +455,7 @@ public final class TrainCollisionResolver {
         // Ascending-rail exception: if there's an ascending rail near the
         // target, this is a legitimate elevation transition — allow the move.
         BlockPos targetPos = BlockPos.containing(targetX, targetY, targetZ);
-        if (hasAscendingRailTransition(level, targetPos, cart)) {
+        if (hasAscendingRailTransition(level, targetX, targetY, targetZ, targetPos, cart)) {
             cart.setPos(targetX, targetY, targetZ);
             return true;
         }
@@ -309,9 +480,10 @@ public final class TrainCollisionResolver {
         int maxBZ = (int) Math.floor(targetZ + halfWidth);
         int bY    = (int) Math.floor(targetY);
 
+        BlockPos.MutableBlockPos cell = new BlockPos.MutableBlockPos();
         for (int bx = minBX; bx <= maxBX; bx++) {
             for (int bz = minBZ; bz <= maxBZ; bz++) {
-                if (isSolidForCart(level, new BlockPos(bx, bY, bz),
+                if (isSolidForCart(level, cell.set(bx, bY, bz),
                                    targetX, targetZ)) {
                     return true;
                 }
@@ -348,58 +520,58 @@ public final class TrainCollisionResolver {
     }
 
     /**
-     * Returns {@code true} if there is an ascending rail at or adjacent to
-     * {@code targetPos} that represents a valid elevation transition from
-     * the cart's direction of travel.
-     * <p>
-     * For example, if the cart is travelling NORTH and the target block has
-     * an ASCENDING_NORTH rail on top or beside it, the cart is entering a
-     * slope — not hitting a wall.
+     * Returns {@code true} if the blocked move is a legitimate elevation
+     * transition for the cart's direction of travel.  The move is allowed only if
+     * <ul>
+     *   <li>the target cell or the cell below it holds an ascending rail whose
+     *       ascending axis equals the travel axis (either sense, so descents work), or</li>
+     *   <li>every blocking solid is exactly the support block under such a rail.</li>
+     * </ul>
      */
-    private static boolean hasAscendingRailTransition(Level level, BlockPos targetPos,
-                                                       AbstractMinecart cart) {
+    private static boolean hasAscendingRailTransition(Level level,
+                                                       double targetX, double targetY, double targetZ,
+                                                       BlockPos targetPos, AbstractMinecart cart) {
         Direction travelDir = DirectionController.getRegisteredDirection(cart);
+        BlockPos.MutableBlockPos m = new BlockPos.MutableBlockPos();
 
-        // Check positions where ascending rails would be during a transition:
-        // - the target pos itself (cart entering base of slope)
-        // - one block above target (ascending rail sits on the support block)
-        // - the block the cart is coming from (ascending rail behind cart)
-        BlockPos[] candidates = {
-            targetPos,
-            targetPos.above(),
-            targetPos.relative(travelDir.getOpposite()),
-            targetPos.relative(travelDir.getOpposite()).above(),
-            targetPos.below(),
-        };
+        if (isAscendingForDirection(level.getBlockState(targetPos), travelDir)) return true;
+        if (isAscendingForDirection(level.getBlockState(m.set(targetPos).move(Direction.DOWN)), travelDir)) return true;
 
-        for (BlockPos checkPos : candidates) {
-            BlockState state = level.getBlockState(checkPos);
-            if (state.getBlock() instanceof BaseRailBlock rb) {
-                RailShape shape = state.getValue(rb.getShapeProperty());
-                if (isAscendingForDirection(shape, travelDir)) {
-                    return true;
+        // Blocking solids that are exactly the support under a matching ascending rail.
+        double halfWidth = 0.49;
+        int minBX = (int) Math.floor(targetX - halfWidth);
+        int maxBX = (int) Math.floor(targetX + halfWidth);
+        int minBZ = (int) Math.floor(targetZ - halfWidth);
+        int maxBZ = (int) Math.floor(targetZ + halfWidth);
+        int bY    = (int) Math.floor(targetY);
+
+        boolean anyBlocked = false;
+        for (int bx = minBX; bx <= maxBX; bx++) {
+            for (int bz = minBZ; bz <= maxBZ; bz++) {
+                if (!isSolidForCart(level, m.set(bx, bY, bz), targetX, targetZ)) continue;
+                anyBlocked = true;
+                if (!isAscendingForDirection(level.getBlockState(m.set(bx, bY + 1, bz)), travelDir)) {
+                    return false;
                 }
             }
         }
-        return false;
+        return anyBlocked;
     }
 
     /**
-     * Returns {@code true} if the given rail shape is an ascending rail
-     * that a cart travelling in {@code dir} would legitimately climb.
-     * <p>
-     * ASCENDING_NORTH means the rail rises toward north — a cart going
-     * north climbs it.  A cart going south descends it (also valid).
+     * Returns {@code true} if {@code state} is an ascending rail whose ascending
+     * axis equals the axis of {@code dir}.  ASCENDING_NORTH/SOUTH run along Z,
+     * ASCENDING_EAST/WEST along X; a cart travelling either way along that axis
+     * climbs or descends it legitimately.
      */
-    private static boolean isAscendingForDirection(RailShape shape, Direction dir) {
-        // Any ascending rail on or near the transition is a valid elevator.
-        // Don't restrict to only the travel direction — a cart may be
-        // approaching a slope from the side during a turn, and descending
-        // carts also need to pass through.
-        return shape == RailShape.ASCENDING_NORTH
-            || shape == RailShape.ASCENDING_SOUTH
-            || shape == RailShape.ASCENDING_EAST
-            || shape == RailShape.ASCENDING_WEST;
+    private static boolean isAscendingForDirection(BlockState state, Direction dir) {
+        if (!(state.getBlock() instanceof BaseRailBlock rb)) return false;
+        RailShape shape = state.getValue(rb.getShapeProperty());
+        return switch (shape) {
+            case ASCENDING_NORTH, ASCENDING_SOUTH -> dir.getAxis() == Direction.Axis.Z;
+            case ASCENDING_EAST, ASCENDING_WEST -> dir.getAxis() == Direction.Axis.X;
+            default -> false;
+        };
     }
 
     /** Clamp a value's magnitude without changing its sign. */

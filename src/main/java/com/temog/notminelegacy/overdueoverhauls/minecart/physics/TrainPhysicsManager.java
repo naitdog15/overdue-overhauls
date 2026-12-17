@@ -1,12 +1,14 @@
 package com.temog.notminelegacy.overdueoverhauls.minecart.physics;
 
+import com.temog.notminelegacy.overdueoverhauls.minecart.CartMass;
 import com.temog.notminelegacy.overdueoverhauls.minecart.TrainManager;
+import com.temog.notminelegacy.overdueoverhauls.minecart.entity.BlastFurnaceMinecartEntity;
 import net.minecraft.nbt.CompoundTag;
+import net.minecraft.world.Container;
 import net.minecraft.world.entity.vehicle.AbstractMinecart;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 
-import javax.annotation.Nullable;
 import java.util.*;
 
 /**
@@ -60,6 +62,12 @@ public final class TrainPhysicsManager {
             lastCacheTickId = currentTick;
         }
 
+        // Plain solo carts (no cargo-dependent mass, no engine, no physics NBT) share one
+        // immutable params object per distinct tare; no per-tick map entry or state build.
+        if (train.size() == 1 && isPlainSolo(cart) && !hasPhysicsData(train)) {
+            return sharedPlainParams(cart, train);
+        }
+
         CachedParams cached = CACHE.get(leadId);
         if (cached != null && cached.tickId == currentTick) {
             return cached.params;
@@ -79,11 +87,16 @@ public final class TrainPhysicsManager {
         if (!train.isEmpty()) {
             CACHE.remove(train.get(0).getUUID());
         }
+        TrainTension.invalidate();
     }
 
     /** Clear all cached params (called on server shutdown / dimension unload). */
     public static void clearCache() {
         CACHE.clear();
+        lastCacheTickId = -1;
+        TrainTension.invalidate();
+        clearShared();
+        TrainPhysicsParams.resetClampWarnings();
     }
 
     // ── Profile / modifier persistence ─────────────────────────────────
@@ -180,11 +193,85 @@ public final class TrainPhysicsManager {
 
     // ── Internal ───────────────────────────────────────────────────────
 
+    /**
+     * Shared default modifiers used when no cart carries physics NBT.
+     * Internal only: never handed out, because modifiers are mutable.
+     */
+    private static final TrainPhysicsModifiers DEFAULT_MODIFIERS = new TrainPhysicsModifiers();
+
+    /** True if any cart in the train carries a profile or modifiers key. */
+    private static boolean hasPhysicsData(List<AbstractMinecart> train) {
+        for (AbstractMinecart cart : train) {
+            CompoundTag data = cart.getPersistentData();
+            if (data.contains(KEY_PROFILE_ID) || data.contains(KEY_MODIFIERS)) return true;
+        }
+        return false;
+    }
+
+    // ── Shared params for plain solo carts ─────────────────────────────
+
+    /**
+     * Shared-table entry. A plain solo cart's params depend only on its mass (pure base
+     * tare: it is not a Container so there is no cargo, and it is not an engine so fuel
+     * state adds no power), the default profile (covered by the registry generation) and
+     * the default modifiers. {@link TrainPhysicsParams} is fully immutable (final fields,
+     * getters only), so one instance can safely be handed to every caller.
+     */
+    private record SharedEntry(double mass, TrainPhysicsParams params) {}
+
+    private static final int SHARED_MAX = 16;
+    private static final SharedEntry[] SHARED = new SharedEntry[SHARED_MAX];
+    private static int sharedCount;
+    private static int sharedGeneration = -1;
+
+    private static void clearShared() {
+        Arrays.fill(SHARED, null);
+        sharedCount = 0;
+        sharedGeneration = -1;
+    }
+
+    /**
+     * True when CartMass and the engine aggregation for this cart depend on nothing but
+     * its type: not a Container (cargo mass; furnace carts are excluded as Containers) and
+     * not an engine type (fuel state drives power).
+     */
+    private static boolean isPlainSolo(AbstractMinecart cart) {
+        return !(cart instanceof Container)
+                && !(cart instanceof BlastFurnaceMinecartEntity);
+    }
+
+    private static TrainPhysicsParams sharedPlainParams(AbstractMinecart cart,
+                                                       List<AbstractMinecart> train) {
+        int gen = TrainPhysicsRegistry.generation();
+        if (gen != sharedGeneration) {
+            clearShared();
+            sharedGeneration = gen;
+        }
+        double mass = CartMass.getCartMass(cart);
+        for (int i = 0; i < sharedCount; i++) {
+            SharedEntry e = SHARED[i];
+            if (e.mass == mass) return e.params;
+        }
+        TrainPhysicsParams params = computeParams(cart, train);
+        if (sharedCount < SHARED_MAX) {
+            SHARED[sharedCount++] = new SharedEntry(mass, params);
+        }
+        return params;
+    }
+
     private static TrainPhysicsParams computeParams(AbstractMinecart lead,
                                                     List<AbstractMinecart> train) {
-        String profileId = getProfileIdFromTrain(train);
+        String profileId;
+        TrainPhysicsModifiers modifiers;
+        if (hasPhysicsData(train)) {
+            profileId = getProfileIdFromTrain(train);
+            modifiers = getModifiersFromTrain(train);
+        } else {
+            // Common case: nothing stored, skip the NBT load/save/equals path
+            profileId = TrainPhysicsRegistry.DEFAULT_PROFILE_ID;
+            modifiers = DEFAULT_MODIFIERS;
+        }
         TrainPhysicsProfile profile = TrainPhysicsRegistry.get(profileId);
-        TrainPhysicsModifiers modifiers = getModifiersFromTrain(train);
         TrainPhysicsState state = TrainPhysicsState.aggregate(train, profile);
         return TrainPhysicsParams.compute(profile, state, modifiers);
     }

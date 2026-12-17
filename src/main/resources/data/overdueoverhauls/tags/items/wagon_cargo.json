@@ -1,0 +1,12 @@
+{
+  "replace": false,
+  "values": [
+    "minecraft:raw_iron",
+    "minecraft:raw_copper",
+    "minecraft:raw_gold",
+    {
+      "id": "#forge:raw_materials",
+      "required": false
+    }
+  ]
+}

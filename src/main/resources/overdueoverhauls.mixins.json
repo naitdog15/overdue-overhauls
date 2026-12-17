@@ -8,8 +8,11 @@
   "priority": 500,
   "mixins": [
     "AbstractMinecartMixin",
+    "DetectorRailBlockMixin",
     "DolphinMixin",
     "DolphinSwimToTreasureGoalMixin",
+    "PointedDripstoneBlockMixin",
+    "ServerEntityMixin",
     "common.ChestedHorseContainerMixin",
     "common.ElderGuardianBeamMixin",
     "common.EaselPaintingLockMixin",
@@ -33,6 +36,8 @@
     "client.DecoratedPotGlowMixin",
     "client.HumanoidArmorLayerTrimMixin",
     "client.IronGolemRendererMixin",
+    "client.MinecartRendererCargoMixin",
+    "client.MinecartRendererPoseMixin",
     "client.SheepFurGlowMixin"
   ],
   "injectors": {

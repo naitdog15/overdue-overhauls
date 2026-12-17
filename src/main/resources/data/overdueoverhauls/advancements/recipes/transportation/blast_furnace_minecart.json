@@ -1,0 +1,33 @@
+{
+  "parent": "minecraft:recipes/root",
+  "criteria": {
+    "has_blast_furnace": {
+      "trigger": "minecraft:inventory_changed",
+      "conditions": {
+        "items": [
+          { "items": [ "minecraft:blast_furnace" ] }
+        ]
+      }
+    },
+    "has_minecart": {
+      "trigger": "minecraft:inventory_changed",
+      "conditions": {
+        "items": [
+          { "items": [ "minecraft:minecart" ] }
+        ]
+      }
+    },
+    "has_the_recipe": {
+      "trigger": "minecraft:recipe_unlocked",
+      "conditions": {
+        "recipe": "overdueoverhauls:blast_furnace_minecart"
+      }
+    }
+  },
+  "requirements": [
+    [ "has_blast_furnace", "has_minecart", "has_the_recipe" ]
+  ],
+  "rewards": {
+    "recipes": [ "overdueoverhauls:blast_furnace_minecart" ]
+  }
+}

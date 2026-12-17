@@ -45,7 +45,7 @@ public final class OOEntities {
                     EntityType.Builder.<OORideableMinecart>of(OORideableMinecart::new, net.minecraft.world.entity.MobCategory.MISC)
                             .sized(0.98F, 0.7F)
                             .clientTrackingRange(8)
-                            .updateInterval(3)
+                            .updateInterval(1)
                             .setShouldReceiveVelocityUpdates(true)
                             .build("overdueoverhauls:rideable_minecart")
             );
@@ -57,7 +57,7 @@ public final class OOEntities {
                     EntityType.Builder.<BlastFurnaceMinecartEntity>of(BlastFurnaceMinecartEntity::new, MobCategory.MISC)
                             .sized(0.98F, 0.7F)
                             .clientTrackingRange(8)
-                            .updateInterval(3)
+                            .updateInterval(1)
                             .setShouldReceiveVelocityUpdates(true)
                             .build("overdueoverhauls:blast_furnace_minecart")
             );
@@ -74,7 +74,7 @@ public final class OOEntities {
                     EntityType.Builder.<OOChestMinecart>of(OOChestMinecart::new, MobCategory.MISC)
                             .sized(0.98F, 0.7F)
                             .clientTrackingRange(8)
-                            .updateInterval(3)
+                            .updateInterval(1)
                             .setShouldReceiveVelocityUpdates(true)
                             .build("overdueoverhauls:chest_minecart")
             );
@@ -86,7 +86,7 @@ public final class OOEntities {
                     EntityType.Builder.<OOHopperMinecart>of(OOHopperMinecart::new, MobCategory.MISC)
                             .sized(0.98F, 0.7F)
                             .clientTrackingRange(8)
-                            .updateInterval(3)
+                            .updateInterval(1)
                             .setShouldReceiveVelocityUpdates(true)
                             .build("overdueoverhauls:hopper_minecart")
             );
@@ -98,7 +98,7 @@ public final class OOEntities {
                     EntityType.Builder.<OOTNTMinecart>of(OOTNTMinecart::new, MobCategory.MISC)
                             .sized(0.98F, 0.7F)
                             .clientTrackingRange(8)
-                            .updateInterval(3)
+                            .updateInterval(1)
                             .setShouldReceiveVelocityUpdates(true)
                             .build("overdueoverhauls:tnt_minecart")
             );
@@ -110,7 +110,7 @@ public final class OOEntities {
                     EntityType.Builder.<OOCommandBlockMinecart>of(OOCommandBlockMinecart::new, MobCategory.MISC)
                             .sized(0.98F, 0.7F)
                             .clientTrackingRange(8)
-                            .updateInterval(3)
+                            .updateInterval(1)
                             .setShouldReceiveVelocityUpdates(true)
                             .build("overdueoverhauls:command_block_minecart")
             );
@@ -122,7 +122,7 @@ public final class OOEntities {
                     EntityType.Builder.<OOSpawnerMinecart>of(OOSpawnerMinecart::new, MobCategory.MISC)
                             .sized(0.98F, 0.7F)
                             .clientTrackingRange(8)
-                            .updateInterval(3)
+                            .updateInterval(1)
                             .setShouldReceiveVelocityUpdates(true)
                             .build("overdueoverhauls:spawner_minecart")
             );
@@ -134,7 +134,7 @@ public final class OOEntities {
                     EntityType.Builder.<OOFurnaceMinecart>of(OOFurnaceMinecart::new, MobCategory.MISC)
                             .sized(0.98F, 0.7F)
                             .clientTrackingRange(8)
-                            .updateInterval(3)
+                            .updateInterval(1)
                             .setShouldReceiveVelocityUpdates(true)
                             .build("overdueoverhauls:furnace_minecart")
             );

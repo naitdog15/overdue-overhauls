@@ -27,11 +27,11 @@ import net.minecraft.world.level.block.entity.BannerBlockEntity;
 public class BannerRendererGlowMixin {
 
     @Unique
-    private static final ThreadLocal<Boolean> temog$glowing = ThreadLocal.withInitial(() -> false);
+    private static boolean temog$glowing;
 
     /** Stores the original packedLight so we can restore it for the base layer. */
     @Unique
-    private static final ThreadLocal<Integer> temog$originalLight = ThreadLocal.withInitial(() -> 0);
+    private static int temog$originalLight;
 
     // ── Capture glowing state from the block entity ──
 
@@ -43,7 +43,7 @@ public class BannerRendererGlowMixin {
     private void temog$captureGlow(BannerBlockEntity banner, float partialTick,
             PoseStack poseStack, MultiBufferSource bufferSource,
             int packedLight, int packedOverlay, CallbackInfo ci) {
-        temog$glowing.set(banner.getPersistentData().getBoolean("Glowing"));
+        temog$glowing = banner.getPersistentData().getBoolean("Glowing");
     }
 
     @Inject(method = "render(Lnet/minecraft/world/level/block/entity/BannerBlockEntity;"
@@ -54,7 +54,7 @@ public class BannerRendererGlowMixin {
     private void temog$clearGlow(BannerBlockEntity banner, float partialTick,
             PoseStack poseStack, MultiBufferSource bufferSource,
             int packedLight, int packedOverlay, CallbackInfo ci) {
-        temog$glowing.set(false);
+        temog$glowing = false;
     }
 
     // ── Modify packedLight in renderPatterns ──
@@ -75,8 +75,8 @@ public class BannerRendererGlowMixin {
         require = 0
     )
     private static int temog$setFullbrightForPatterns(int packedLight) {
-        if (temog$glowing.get()) {
-            temog$originalLight.set(packedLight);
+        if (temog$glowing) {
+            temog$originalLight = packedLight;
             return 0xF000F0;
         }
         return packedLight;
@@ -97,8 +97,8 @@ public class BannerRendererGlowMixin {
         require = 0
     )
     private static int temog$restoreBaseLightForBaseLayer(int packedLight) {
-        if (temog$glowing.get()) {
-            return temog$originalLight.get();
+        if (temog$glowing) {
+            return temog$originalLight;
         }
         return packedLight;
     }

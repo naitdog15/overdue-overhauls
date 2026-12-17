@@ -1,21 +1,36 @@
 package com.temog.notminelegacy.overdueoverhauls.minecart;
 
 import com.mojang.logging.LogUtils;
+import com.temog.notminelegacy.overdueoverhauls.minecart.network.MinecartNetwork;
+import com.temog.notminelegacy.overdueoverhauls.minecart.physics.MotionGovernorFinalizer;
+import com.temog.notminelegacy.overdueoverhauls.minecart.physics.PushContacts;
 import com.temog.notminelegacy.overdueoverhauls.minecart.physics.SpeedLimitService;
+import com.temog.notminelegacy.overdueoverhauls.minecart.physics.TrainBoostState;
 import com.temog.notminelegacy.overdueoverhauls.minecart.physics.TrainPhysicsManager;
 import com.temog.notminelegacy.overdueoverhauls.minecart.physics.TrainPhysicsParams;
+import com.temog.notminelegacy.overdueoverhauls.minecart.physics.TrainPhysicsRegistry;
+import com.temog.notminelegacy.overdueoverhauls.minecart.physics.TrainTension;
 import com.temog.notminelegacy.overdueoverhauls.registry.OOSounds;
+import it.unimi.dsi.fastutil.ints.Int2ObjectOpenHashMap;
 import net.minecraft.core.BlockPos;
+import net.minecraft.core.particles.ItemParticleOption;
+import net.minecraft.core.particles.ParticleTypes;
 import net.minecraft.nbt.CompoundTag;
+import net.minecraft.nbt.IntArrayTag;
+import net.minecraft.nbt.Tag;
+import net.minecraft.network.chat.Component;
 import net.minecraft.server.level.ServerLevel;
+import net.minecraft.server.level.ServerPlayer;
+import net.minecraft.sounds.SoundEvents;
 import net.minecraft.sounds.SoundSource;
 import net.minecraft.world.entity.Entity;
+import net.minecraft.world.entity.item.ItemEntity;
+import net.minecraft.world.entity.player.Player;
 import net.minecraft.world.entity.vehicle.AbstractMinecart;
 import net.minecraft.world.item.ItemStack;
 import net.minecraft.world.item.Items;
 import net.minecraft.world.level.Level;
 import net.minecraft.world.level.block.BaseRailBlock;
-import net.minecraft.world.level.block.PoweredRailBlock;
 import net.minecraft.world.level.block.state.BlockState;
 import net.minecraft.world.level.block.state.properties.RailShape;
 import net.minecraft.world.phys.Vec3;
@@ -62,15 +77,19 @@ public final class TrainManager {
     public static final String HEALTH_INIT     = "OO_HealthInit";
     /** Encoded block position of the last powered rail that gave a speed boost. */
     public static final String LAST_BOOST_POS  = "OO_LastBoostPos";
-    /** Previous tick X position for actual displacement tracking. */
-    private static final String PREV_POS_X     = "OO_PrevPosX";
-    /** Previous tick Z position for actual displacement tracking. */
-    private static final String PREV_POS_Z     = "OO_PrevPosZ";
     /** Whether the S key (backward / soft reverse) is being held. */
     public static final String IS_BACKWARD     = "OO_IsBackward";
     private static final String WAS_REVERSING   = "OO_WasReversing";
-    /** Consecutive ticks this cart has been off-rail (for derail chain break). */
-    private static final String DERAIL_TICKS    = "OO_DerailTicks";
+
+    /**
+     * Legacy persistent keys that used to hold transient counters (derail ticks,
+     * speed-log previous position, watcher counters).  They now live in static
+     * transient maps; any copy found in a cart's persistent data is removed once.
+     */
+    private static final String[] LEGACY_TRANSIENT_KEYS = {
+            "OO_DerailTicks", "OO_PrevPosX", "OO_PrevPosZ",
+            "OO_SeqViolTicks", "OO_ChainIntegrityTicks", "OO_PostSlopeCooldown"
+    };
 
     /** Ticks a cart must be continuously off-rail before chains break. */
     private static final int DERAIL_GRACE_TICKS = 5;
@@ -82,7 +101,85 @@ public final class TrainManager {
     private static final Map<UUID, List<AbstractMinecart>> TRAIN_CACHE = new HashMap<>();
     private static long trainCacheTick = Long.MIN_VALUE;
 
+    // Per-tick memo of SUCCESSFUL validateLink outcomes (cart entity id -> resolved partner), one
+    // map per direction.  Only fully valid links are stored (resolved, alive, reciprocal,
+    // entity-ticking); every other outcome re-runs the full validation.  Cleared alongside
+    // TRAIN_CACHE and by the link setters.
+    private static final Int2ObjectOpenHashMap<AbstractMinecart> VALID_FRONT = new Int2ObjectOpenHashMap<>();
+    private static final Int2ObjectOpenHashMap<AbstractMinecart> VALID_BACK = new Int2ObjectOpenHashMap<>();
+
+    /** Ticks a link partner must stay unresolved (in ticking chunks) before the link is dropped. */
+    private static final long UNRESOLVED_GRACE_TICKS = 40L;
+
+    /** A miss streak is dropped when validateLink did not see the partner missing for this many ticks. */
+    private static final long UNRESOLVED_MAX_GAP_TICKS = 20L;
+
+    /**
+     * Partner UUID -> {@code {firstMissTick, lastMissTick}} of the current streak of ticks
+     * in which the partner could not be resolved while the area was entity-ticking (transient).
+     */
+    private static final Map<UUID, long[]> UNRESOLVED_SINCE = new HashMap<>();
+
+    /** Per-cart transient counters formerly stored in persistent NBT. */
+    private static final class CartCounters {
+        int derailTicks;
+        boolean hasPrevPos;
+        double prevPosX;
+        double prevPosZ;
+    }
+
+    private static final Map<UUID, CartCounters> CART_COUNTERS = new HashMap<>();
+
+    /** Idle-coast friction already applied this tick, cart UUID -> gameTime (transient). */
+    private static final Map<UUID, Long> IDLE_COAST_TICK = new HashMap<>();
+
+    /** Horizontal speed (bpt) below which an idle coasting train is stopped dead. */
+    static final double IDLE_COAST_STOP_BPT = 0.025;
+
+    /** Carts whose legacy transient NBT keys have already been stripped this session. */
+    private static final Set<UUID> LEGACY_CLEANED = new HashSet<>();
+
+    /** Why a chain link was broken (used by {@link #breakLink}). */
+    public enum BreakReason { MANUAL, DERAIL, SEQUENCE, INTEGRITY, OPPOSING_PULL, TENSION, DESTROYED }
+
+    /** Last game time a chain-snap message was sent to each player (one message per player per tick). */
+    private static final Map<UUID, Long> SNAP_MESSAGE_TICK = new HashMap<>();
+
+    /** Radius (blocks) around a snapped link within which players are told about it. */
+    private static final double SNAP_MESSAGE_RADIUS = 12.0;
+
     private TrainManager() {}
+
+    /**
+     * Lang key of the action-bar message shown when a link snaps, or null for a deliberate
+     * (manual) unlink which needs no message.
+     */
+    @Nullable
+    public static String chainSnapMessageKey(BreakReason r) {
+        if (r == BreakReason.MANUAL) return null;
+        return "message.overdueoverhauls.minecart.chain_snapped." + r.name().toLowerCase(Locale.ROOT);
+    }
+
+    private static void sendSnapMessages(ServerLevel sl, AbstractMinecart front, AbstractMinecart back,
+                                         String key, double midX, double midY, double midZ) {
+        Set<ServerPlayer> recipients = new LinkedHashSet<>();
+        for (Entity e : front.getIndirectPassengers()) {
+            if (e instanceof ServerPlayer sp) recipients.add(sp);
+        }
+        for (Entity e : back.getIndirectPassengers()) {
+            if (e instanceof ServerPlayer sp) recipients.add(sp);
+        }
+        double r2 = SNAP_MESSAGE_RADIUS * SNAP_MESSAGE_RADIUS;
+        for (ServerPlayer sp : sl.players()) {
+            if (sp.distanceToSqr(midX, midY, midZ) <= r2) recipients.add(sp);
+        }
+        long now = sl.getGameTime();
+        for (ServerPlayer sp : recipients) {
+            Long last = SNAP_MESSAGE_TICK.put(sp.getUUID(), now);
+            if (last != null && last == now) continue;
+            sp.displayClientMessage(Component.translatable(key), true);
+        }
+    }
 
     // ════════════════════════════════════════════════════════════════════
     //  Per-tick cache management
@@ -95,6 +192,7 @@ public final class TrainManager {
     public static void beginTick(long serverTick) {
         if (serverTick != trainCacheTick) {
             TRAIN_CACHE.clear();
+            clearLinkMemo();
             trainCacheTick = serverTick;
         }
     }
@@ -102,6 +200,39 @@ public final class TrainManager {
     /** Invalidate the train-list cache (call when links change). */
     static void invalidateTrainCache() {
         TRAIN_CACHE.clear();
+        clearLinkMemo();
+    }
+
+    /** Unconditionally clear the train-list cache (called at ServerTick START). */
+    public static void clearTickCaches() {
+        TRAIN_CACHE.clear();
+        clearLinkMemo();
+    }
+
+    /** Drop the per-tick validated-link memo. */
+    private static void clearLinkMemo() {
+        VALID_FRONT.clear();
+        VALID_BACK.clear();
+    }
+
+    /** Forget a player's snap-message throttle (logout). */
+    public static void forgetPlayer(UUID playerId) {
+        SNAP_MESSAGE_TICK.remove(playerId);
+    }
+
+    /** Drop all static / transient state (called on ServerStoppedEvent). */
+    public static void resetAll() {
+        DERAIL_MARK.clear();
+        TRAIN_GRAVITY.clear();
+        TRAIN_CACHE.clear();
+        clearLinkMemo();
+        trainCacheTick = Long.MIN_VALUE;
+        UNRESOLVED_SINCE.clear();
+        CART_COUNTERS.clear();
+        LEGACY_CLEANED.clear();
+        IDLE_COAST_TICK.clear();
+        SNAP_MESSAGE_TICK.clear();
+        TrainWatcher.resetAll();
     }
 
     // ════════════════════════════════════════════════════════════════════
@@ -143,7 +274,18 @@ public final class TrainManager {
         return data.hasUUID(BACK_LINK) ? data.getUUID(BACK_LINK) : null;
     }
 
+    /** Cheap presence check (no UUID allocation). */
+    public static boolean hasFrontLink(AbstractMinecart cart) {
+        return cart.getPersistentData().hasUUID(FRONT_LINK);
+    }
+
+    /** Cheap presence check (no UUID allocation). */
+    public static boolean hasBackLink(AbstractMinecart cart) {
+        return cart.getPersistentData().hasUUID(BACK_LINK);
+    }
+
     public static void setFrontLink(AbstractMinecart cart, @Nullable UUID uuid) {
+        invalidateTrainCache(); // link memo + train list
         CompoundTag data = cart.getPersistentData();
         if (uuid != null) {
             data.putUUID(FRONT_LINK, uuid);
@@ -155,6 +297,7 @@ public final class TrainManager {
     }
 
     public static void setBackLink(AbstractMinecart cart, @Nullable UUID uuid) {
+        invalidateTrainCache(); // link memo + train list
         CompoundTag data = cart.getPersistentData();
         if (uuid != null) {
             data.putUUID(BACK_LINK, uuid);
@@ -186,6 +329,7 @@ public final class TrainManager {
      */
     public static boolean link(AbstractMinecart front, AbstractMinecart back) {
         if (front == back) return false;
+        if (!front.isAlive() || front.isRemoved() || !back.isAlive() || back.isRemoved()) return false;
         if (front.level() != back.level()) return false;
 
         // Cannot link carts that are off the rails
@@ -199,16 +343,26 @@ public final class TrainManager {
         if (Objects.equals(getFrontLink(front), back.getUUID())) return false;
         if (Objects.equals(getBackLink(back), front.getUUID())) return false;
 
+        // front's back slot must be free; back's front slot must be free
+        if (hasBackLink(front) || hasFrontLink(back)) return false;
+
+        // Both carts already in the same train (A-B-C, link A and C) -> would form a cycle.
+        List<AbstractMinecart> ft = getTrainCarts(front);
+        for (AbstractMinecart c : ft) {
+            if (c == back) return false;
+        }
+
         // Check train length
-        int trainLen = getTrainLength(front) + getTrainLength(back);
+        int trainLen = ft.size() + getTrainCarts(back).size();
         if (trainLen > MinecartOverhaulConfig.MAX_TRAIN_LENGTH.get()) return false;
 
-        // front's back slot must be free; back's front slot must be free
-        if (getBackLink(front) != null || getFrontLink(back) != null) return false;
-
+        TrainPhysicsManager.invalidate(front);
+        TrainPhysicsManager.invalidate(back);
         setBackLink(front, back.getUUID());
         setFrontLink(back, front.getUUID());
         invalidateTrainCache();
+        TrainPhysicsManager.invalidate(front);
+        TrainPhysicsManager.invalidate(back);
         return true;
     }
 
@@ -222,11 +376,18 @@ public final class TrainManager {
         if (backUUID == null) return false;
 
         AbstractMinecart back = resolve(cart.level(), backUUID);
+        TrainPhysicsManager.invalidate(cart);
+        if (back != null) TrainPhysicsManager.invalidate(back);
         setBackLink(cart, null);
-        if (back != null) {
+        if (back != null && cart.getUUID().equals(getFrontLink(back))) {
             setFrontLink(back, null);
         }
+        UNRESOLVED_SINCE.remove(backUUID);
         invalidateTrainCache();
+        TrainPhysicsManager.invalidate(cart);
+        if (back != null) TrainPhysicsManager.invalidate(back);
+        syncLink(cart);
+        syncLink(back);
         return true;
     }
 
@@ -240,11 +401,18 @@ public final class TrainManager {
         if (frontUUID == null) return false;
 
         AbstractMinecart front = resolve(cart.level(), frontUUID);
+        TrainPhysicsManager.invalidate(cart);
+        if (front != null) TrainPhysicsManager.invalidate(front);
         setFrontLink(cart, null);
-        if (front != null) {
+        if (front != null && cart.getUUID().equals(getBackLink(front))) {
             setBackLink(front, null);
         }
+        UNRESOLVED_SINCE.remove(frontUUID);
         invalidateTrainCache();
+        TrainPhysicsManager.invalidate(cart);
+        if (front != null) TrainPhysicsManager.invalidate(front);
+        syncLink(cart);
+        syncLink(front);
         return true;
     }
 
@@ -256,34 +424,294 @@ public final class TrainManager {
         return freed;
     }
 
-    /** Drop chain items for every link that was on this cart. */
-    public static void dropChainsForBrokenCart(AbstractMinecart cart) {
-        if (!MinecartOverhaulConfig.RETURN_CHAIN_ON_BREAK.get()) return;
-        int chains = unlinkAll(cart);
-        for (int i = 0; i < chains; i++) {
-            cart.spawnAtLocation(new ItemStack(Items.CHAIN));
+    /** Server-only, null-safe link sync. */
+    private static void syncLink(@Nullable AbstractMinecart cart) {
+        if (cart == null || cart.level().isClientSide()) return;
+        MinecartNetwork.sendLinkSync(cart);
+    }
+
+    /**
+     * Central chain-break helper.  Breaks the {@code front -> back} link (if it exists),
+     * drops one chain item at the midpoint when {@code dropChain}, plays the break sound and
+     * particles, and syncs both carts to clients.
+     *
+     * @return false if the two carts are not linked front -> back
+     */
+    public static boolean breakLink(AbstractMinecart front, AbstractMinecart back,
+                                    BreakReason reason, boolean dropChain) {
+        if (front == null || back == null) return false;
+        if (!back.getUUID().equals(getBackLink(front))) return false;
+
+        TrainPhysicsManager.invalidate(front);
+        TrainPhysicsManager.invalidate(back);
+        setBackLink(front, null);
+        if (front.getUUID().equals(getFrontLink(back))) {
+            setFrontLink(back, null);
         }
+        UNRESOLVED_SINCE.remove(back.getUUID());
+        TrainWatcher.resetPairCounters(front.getUUID());
+        invalidateTrainCache();
+        TrainPhysicsManager.invalidate(front);
+        TrainPhysicsManager.invalidate(back);
+
+        Level level = front.level();
+        double midX = (front.getX() + back.getX()) / 2.0;
+        double midY = (front.getY() + back.getY()) / 2.0;
+        double midZ = (front.getZ() + back.getZ()) / 2.0;
+
+        if (dropChain) {
+            level.addFreshEntity(new ItemEntity(level, midX, midY, midZ, new ItemStack(Items.CHAIN)));
+        }
+        if (level instanceof ServerLevel sl) {
+            sl.playSound(null, midX, midY, midZ, SoundEvents.CHAIN_BREAK, SoundSource.NEUTRAL,
+                    1.0f, 0.9f + sl.random.nextFloat() * 0.2f);
+            sl.sendParticles(new ItemParticleOption(ParticleTypes.ITEM, new ItemStack(Items.CHAIN)),
+                    midX, midY, midZ, 6, 0.15, 0.15, 0.15, 0.05);
+            MinecartNetwork.sendLinkSync(front);
+            MinecartNetwork.sendLinkSync(back);
+            String snapKey = chainSnapMessageKey(reason);
+            if (snapKey != null) {
+                sendSnapMessages(sl, front, back, snapKey, midX, midY, midZ);
+            }
+        }
+
+        if (MinecartOverhaulConfig.DEBUG_COUPLER_BREAK.get()) {
+            LOGGER.info("[OO Chain] breakLink {}: carts {} -> {} (dropChain={})",
+                    reason, front.getId(), back.getId(), dropChain);
+        }
+        return true;
+    }
+
+    /**
+     * Break every link on this cart (destruction path, e.g. crash or damage).
+     * Always unlinks; drops chain items only when configured.
+     */
+    public static void dropChainsForBrokenCart(AbstractMinecart cart) {
+        dropChainsForBrokenCart(cart, BreakReason.DESTROYED);
+    }
+
+    private static void dropChainsForBrokenCart(AbstractMinecart cart, BreakReason reason) {
+        boolean drop = MinecartOverhaulConfig.RETURN_CHAIN_ON_BREAK.get();
+        Level level = cart.level();
+        int sideCleared = 0;
+
+        UUID frontId = getFrontLink(cart);
+        if (frontId != null) {
+            AbstractMinecart front = resolve(level, frontId);
+            if (front == null || !breakLink(front, cart, reason, drop)) {
+                // Unresolved (or inconsistent) partner: clear just this side.
+                TrainPhysicsManager.invalidate(cart);
+                setFrontLink(cart, null);
+                UNRESOLVED_SINCE.remove(frontId);
+                invalidateTrainCache();
+                TrainPhysicsManager.invalidate(cart);
+                sideCleared++;
+            }
+        }
+
+        UUID backId = getBackLink(cart);
+        if (backId != null) {
+            AbstractMinecart back = resolve(level, backId);
+            if (back == null || !breakLink(cart, back, reason, drop)) {
+                TrainPhysicsManager.invalidate(cart);
+                setBackLink(cart, null);
+                UNRESOLVED_SINCE.remove(backId);
+                invalidateTrainCache();
+                TrainPhysicsManager.invalidate(cart);
+                sideCleared++;
+            }
+        }
+
+        if (sideCleared > 0) {
+            if (level instanceof ServerLevel sl) {
+                // One cue per cleared side, whether or not an item is returned.
+                for (int i = 0; i < sideCleared; i++) {
+                    sl.playSound(null, cart.getX(), cart.getY(), cart.getZ(), SoundEvents.CHAIN_BREAK,
+                            SoundSource.NEUTRAL, 0.8f, 0.9f + sl.random.nextFloat() * 0.2f);
+                    sl.sendParticles(new ItemParticleOption(ParticleTypes.ITEM, new ItemStack(Items.CHAIN)),
+                            cart.getX(), cart.getY() + 0.5, cart.getZ(), 4, 0.15, 0.15, 0.15, 0.05);
+                }
+            }
+            if (drop) {
+                for (int i = 0; i < sideCleared; i++) {
+                    cart.spawnAtLocation(new ItemStack(Items.CHAIN));
+                }
+            }
+            syncLink(cart);
+        }
+    }
+
+    /**
+     * Server-side removal hook (called for every AbstractMinecart leaving a level).
+     * KILLED / CHANGED_DIMENSION: clear the neighbours' reciprocal links.  Unloads and
+     * discards (e.g. entity replacement) keep their links; the unresolved-partner rule
+     * in {@link #validateLink} handles true discards.
+     */
+    public static void onCartRemoved(AbstractMinecart cart) {
+        DERAIL_MARK.remove(cart.getId());
+        UUID id = cart.getUUID();
+        UUID frontId = getFrontLink(cart);
+        UUID backId = getBackLink(cart);
+        Level level = cart.level();
+
+        Entity.RemovalReason reason = cart.getRemovalReason();
+        if (level instanceof ServerLevel
+                && (reason == Entity.RemovalReason.KILLED || reason == Entity.RemovalReason.CHANGED_DIMENSION)) {
+            if (frontId != null) {
+                AbstractMinecart n = resolve(level, frontId);
+                if (n != null && n != cart) {
+                    if (id.equals(getBackLink(n))) setBackLink(n, null);
+                    invalidateTrainCache();
+                    TrainPhysicsManager.invalidate(n);
+                    syncLink(n);
+                }
+            }
+            if (backId != null) {
+                AbstractMinecart n = resolve(level, backId);
+                if (n != null && n != cart) {
+                    if (id.equals(getFrontLink(n))) setFrontLink(n, null);
+                    invalidateTrainCache();
+                    TrainPhysicsManager.invalidate(n);
+                    syncLink(n);
+                }
+            }
+        }
+
+        invalidateTrainCache();
+        UNRESOLVED_SINCE.remove(id);
+        if (frontId != null) UNRESOLVED_SINCE.remove(frontId);
+        if (backId != null) UNRESOLVED_SINCE.remove(backId);
+        CART_COUNTERS.remove(id);
+        LEGACY_CLEANED.remove(id);
+        IDLE_COAST_TICK.remove(id);
+        TrainWatcher.forgetCart(id);
     }
 
     // ════════════════════════════════════════════════════════════════════
     //  Train traversal
     // ════════════════════════════════════════════════════════════════════
 
+    /**
+     * Validate one link of {@code cart} and return the live partner, or null when there is
+     * no link, the partner is not resolvable (link kept, treated as end of train), or the
+     * link was just cleared.  Never clears a link only because the partner is unresolved,
+     * except after {@link #UNRESOLVED_GRACE_TICKS} when the surrounding area is entity-ticking.
+     */
+    @Nullable
+    private static AbstractMinecart validateLink(AbstractMinecart cart, boolean front) {
+        // Memo hit: this exact link already validated in full this tick (see VALID_FRONT).
+        Int2ObjectOpenHashMap<AbstractMinecart> memo = front ? VALID_FRONT : VALID_BACK;
+        if (!memo.isEmpty()) {
+            AbstractMinecart hit = memo.get(cart.getId());
+            if (hit != null && hit.isAlive()) return hit;
+        }
+
+        UUID id = front ? getFrontLink(cart) : getBackLink(cart);
+        if (id == null) return null;
+        Level level = cart.level();
+        if (!(level instanceof ServerLevel sl)) return null;
+
+        AbstractMinecart partner = resolve(level, id);
+        if (partner == null) {
+            // (c) unresolved: keep the UUID, end the train here.  The grace window only
+            // counts while the surrounding area is entity-ticking; otherwise the partner
+            // may simply be in an unloaded/non-ticking chunk, so the timer is dropped and
+            // restarts once the area is active again.
+            if (!isAreaEntityTicking(sl, cart.blockPosition())) {
+                if (!UNRESOLVED_SINCE.isEmpty()) UNRESOLVED_SINCE.remove(id);
+                return null;
+            }
+            long now = sl.getGameTime();
+            long[] streak = UNRESOLVED_SINCE.get(id);
+            if (streak == null || now - streak[1] > UNRESOLVED_MAX_GAP_TICKS) {
+                // New streak (or the cart was non-ticking in between, so it was not consecutive).
+                UNRESOLVED_SINCE.put(id, new long[]{now, now});
+                return null;
+            }
+            streak[1] = now;
+            if (now - streak[0] >= UNRESOLVED_GRACE_TICKS) {
+                if (front) setFrontLink(cart, null); else setBackLink(cart, null);
+                UNRESOLVED_SINCE.remove(id);
+                invalidateTrainCache();
+                syncLink(cart);
+                if (MinecartOverhaulConfig.DEBUG_COUPLER_BREAK.get()) {
+                    LOGGER.info("[OO Chain] Cart {} dropped {} link to gone partner {}",
+                            cart.getId(), front ? "front" : "back", id);
+                }
+            }
+            return null;
+        }
+        if (!UNRESOLVED_SINCE.isEmpty()) UNRESOLVED_SINCE.remove(id);
+
+        if (!partner.isAlive() || partner.isRemoved()) {
+            // (a) dead partner: clear both sides, sync every cart whose back link changed.
+            if (front) {
+                setFrontLink(cart, null);
+                if (cart.getUUID().equals(getBackLink(partner))) {
+                    setBackLink(partner, null);
+                    syncLink(partner);
+                }
+            } else {
+                setBackLink(cart, null);
+                if (cart.getUUID().equals(getFrontLink(partner))) {
+                    setFrontLink(partner, null);
+                }
+                syncLink(cart);
+            }
+            invalidateTrainCache();
+            return null;
+        }
+
+        Tag reciprocal = partner.getPersistentData().get(front ? BACK_LINK : FRONT_LINK);
+        if (!tagIsUuid(reciprocal, cart.getUUID())) {
+            // (b) partner does not point back at us: drop our side.
+            if (front) setFrontLink(cart, null); else setBackLink(cart, null);
+            invalidateTrainCache();
+            syncLink(cart);
+            return null;
+        }
+        // (d) partner is loaded but its chunk is not entity-ticking: keep the link, but end the
+        // train here so train-wide passes never move carts the tick loop itself skips (EN-06).
+        if (!sl.isPositionEntityTicking(partner.blockPosition())) return null;
+        // Fully valid: memoise for the rest of this tick (cleared on any link change).
+        memo.put(cart.getId(), partner);
+        return partner;
+    }
+
+    /**
+     * Allocation-free {@code tag == putUUID(uuid)} test: an {@link IntArrayTag} of length 4 holding
+     * the UUID halves.  A missing or malformed tag never matches (as {@code hasUUID} gates
+     * {@code getUUID} to null in {@link #getFrontLink}).
+     */
+    private static boolean tagIsUuid(@Nullable Tag tag, UUID uuid) {
+        if (!(tag instanceof IntArrayTag ia)) return false;
+        int[] v = ia.getAsIntArray();
+        if (v.length != 4) return false;
+        long msb = uuid.getMostSignificantBits();
+        long lsb = uuid.getLeastSignificantBits();
+        return v[0] == (int) (msb >> 32) && v[1] == (int) msb
+                && v[2] == (int) (lsb >> 32) && v[3] == (int) lsb;
+    }
+
+    /** True when {@code pos} and the four (+-8, 0, +-8) offsets are all entity-ticking. */
+    private static boolean isAreaEntityTicking(ServerLevel level, BlockPos pos) {
+        return level.isPositionEntityTicking(pos)
+                && level.isPositionEntityTicking(pos.offset(8, 0, 8))
+                && level.isPositionEntityTicking(pos.offset(8, 0, -8))
+                && level.isPositionEntityTicking(pos.offset(-8, 0, 8))
+                && level.isPositionEntityTicking(pos.offset(-8, 0, -8));
+    }
+
     /** Walk to the front-most cart of this train. */
     @Nullable
     public static AbstractMinecart getLeadCart(AbstractMinecart cart) {
-        Set<UUID> visited = new HashSet<>();
+        if (!hasFrontLink(cart) && !hasBackLink(cart)) return cart; // solo: nothing to walk
+        Set<AbstractMinecart> visited = Collections.newSetFromMap(new IdentityHashMap<>());
         AbstractMinecart current = cart;
         while (current != null) {
-            if (!visited.add(current.getUUID())) break; // cycle guard
-            UUID frontUUID = getFrontLink(current);
-            if (frontUUID == null) return current;
-            AbstractMinecart next = resolve(current.level(), frontUUID);
-            if (next == null) {
-                // Front link is stale — clean it up
-                setFrontLink(current, null);
-                return current;
-            }
+            if (!visited.add(current)) break; // cycle guard
+            AbstractMinecart next = validateLink(current, true);
+            if (next == null) return current; // no front link, unresolved, or just cleared
             current = next;
         }
         return cart;
@@ -291,28 +719,33 @@ public final class TrainManager {
 
     /** Build an ordered list of all carts in this train, from front to back. */
     public static List<AbstractMinecart> getTrainCarts(AbstractMinecart anyCartInTrain) {
+        // Solo cart (no links): never cached, nothing to walk.
+        if (!hasFrontLink(anyCartInTrain) && !hasBackLink(anyCartInTrain)) return List.of(anyCartInTrain);
+
         // Check per-tick cache
         UUID queryId = anyCartInTrain.getUUID();
         List<AbstractMinecart> cached = TRAIN_CACHE.get(queryId);
-        if (cached != null) return cached;
+        if (cached != null) {
+            boolean stale = false;
+            for (int i = 0, n = cached.size(); i < n; i++) {
+                if (!cached.get(i).isAlive()) { stale = true; break; }
+            }
+            if (!stale) return cached;
+            for (AbstractMinecart c : cached) {
+                TRAIN_CACHE.remove(c.getUUID());
+            }
+            TRAIN_CACHE.remove(queryId);
+        }
 
         AbstractMinecart lead = getLeadCart(anyCartInTrain);
         if (lead == null) return List.of(anyCartInTrain);
 
         List<AbstractMinecart> train = new ArrayList<>();
-        Set<UUID> visited = new HashSet<>();
+        Set<AbstractMinecart> visited = Collections.newSetFromMap(new IdentityHashMap<>());
         AbstractMinecart current = lead;
-        while (current != null && visited.add(current.getUUID())) {
+        while (current != null && visited.add(current)) {
             train.add(current);
-            UUID backUUID = getBackLink(current);
-            if (backUUID == null) break;
-            AbstractMinecart next = resolve(current.level(), backUUID);
-            if (next == null) {
-                // Stale back link — clean up
-                setBackLink(current, null);
-                break;
-            }
-            current = next;
+            current = validateLink(current, false);
         }
 
         // Cache for every cart in the train so subsequent lookups are O(1)
@@ -326,6 +759,14 @@ public final class TrainManager {
     /** Count carts reachable from this cart (in both directions). */
     public static int getTrainLength(AbstractMinecart cart) {
         return getTrainCarts(cart).size();
+    }
+
+    /** Index of {@code cart} in {@code train} by reference equality, or -1. */
+    static int indexOf(List<AbstractMinecart> train, AbstractMinecart cart) {
+        for (int i = 0, n = train.size(); i < n; i++) {
+            if (train.get(i) == cart) return i;
+        }
+        return -1;
     }
 
     // ════════════════════════════════════════════════════════════════════
@@ -354,6 +795,43 @@ public final class TrainManager {
     public static void onMinecartTick(AbstractMinecart cart) {
         if (cart.level().isClientSide()) return;
 
+        // Before any OO write: impulses that landed after the cart's own tick are external
+        MotionGovernorFinalizer.rebaseExternalImpulses(cart);
+
+        // Crash-doomed cart awaiting its staggered break: hold it still, no acceleration or cruise.
+        if (CrashHandler.isDoomed(cart)) {
+            cart.setDeltaMovement(0, cart.getDeltaMovement().y, 0);
+            return;
+        }
+
+        if (isRailDetached(cart)) {
+            CompoundTag data = cart.getPersistentData();
+            data.putFloat(CRUISE_SPEED, 0.0F);
+            data.putBoolean(CRUISE_ACTIVE, false);
+            Vec3 motion = cart.getDeltaMovement();
+            cart.setDeltaMovement(motion.x * 0.85, motion.y, motion.z * 0.85);
+            // The derail memory (canSnapPair) must not skip the off-rail chain break below: a cart that stays
+            // off the rails for DERAIL_GRACE_TICKS still severs all its links.
+            if ((hasFrontLink(cart) || hasBackLink(cart)) && !isOnRail(cart) && !CrashHandler.isNearRailElevation(cart)) {
+                CartCounters counters = CART_COUNTERS.computeIfAbsent(cart.getUUID(), k -> new CartCounters());
+                if (++counters.derailTicks >= DERAIL_GRACE_TICKS) {
+                    dropChainsForBrokenCart(cart, BreakReason.DERAIL);
+                    counters.derailTicks = 0;
+                }
+            }
+            ensureHealth(cart);
+            updateLinks(cart);
+            return;
+        }
+
+        // One-time removal of legacy transient counters from persistent NBT.
+        if (LEGACY_CLEANED.add(cart.getUUID())) {
+            CompoundTag legacy = cart.getPersistentData();
+            for (String key : LEGACY_TRANSIENT_KEYS) {
+                if (legacy.contains(key)) legacy.remove(key);
+            }
+        }
+
         // ── Block collision: dead stop ──────────────────────────────────
         // If Entity.move() resolved a horizontal collision (wall at end of
         // track, block in the path, etc.) and the cart's post-collision
@@ -376,7 +854,13 @@ public final class TrainManager {
                 }
             }
 
-            if (onSlope) {
+            if (onSlope && !MotionGovernorFinalizer.hasHardConstraint(cart)
+                    && TrainPhysicsRegistry.tensionEnabled() && (hasFrontLink(cart) || hasBackLink(cart))
+                    && getTrainCarts(cart).size() > 1) {
+                // Tension model, linked train on a slope: the route walker already owns the velocity (the flag is only
+                // the incline's own terrain). Restoring cruise x 0.92 here overwrote the solve's speed every other
+                // tick and the governor then added its full acceleration cap, so trains gained speed uphill.
+            } else if (onSlope && !MotionGovernorFinalizer.hasHardConstraint(cart)) {
                 // Slope transition: vanilla's move() zeroed/reversed velocity.
                 // Restore it from cruise in the REGISTERED travel direction
                 // (immune to collision damage) with a small speed penalty.
@@ -392,6 +876,7 @@ public final class TrainManager {
                 double postCollisionSpeed = getHorizontalSpeed(cart);
                 if (postCollisionSpeed < 0.1) { // < 2 b/s → effectively blocked
                     cart.setDeltaMovement(0, cart.getDeltaMovement().y, 0);
+                    MotionGovernorFinalizer.markHardDecel(cart);
                     CompoundTag bcd = cart.getPersistentData();
                     bcd.putFloat(CRUISE_SPEED, 0f);
                     bcd.putBoolean(CRUISE_ACTIVE, false);
@@ -431,36 +916,33 @@ public final class TrainManager {
             }
 
             // ── Derail chain break: if off-rail for DERAIL_GRACE_TICKS, sever all chains ──
-            boolean isLinked = getFrontLink(cart) != null || getBackLink(cart) != null;
+            boolean isLinked = hasFrontLink(cart) || hasBackLink(cart);
             if (isLinked) {
-                int derailTicks = offData.getInt(DERAIL_TICKS) + 1;
-                offData.putInt(DERAIL_TICKS, derailTicks);
+                CartCounters counters = CART_COUNTERS.computeIfAbsent(cart.getUUID(), k -> new CartCounters());
+                int derailTicks = ++counters.derailTicks;
                 if (derailTicks >= DERAIL_GRACE_TICKS) {
-                    LOGGER.info("[OO Chain] Cart {} derailed for {}t — breaking all chains",
-                            cart.getId(), derailTicks);
-                    dropChainsForBrokenCart(cart);
-                    cart.level().playSound(null, cart.blockPosition(),
-                            net.minecraft.sounds.SoundEvents.CHAIN_BREAK,
-                            SoundSource.BLOCKS, 1.0f, 1.0f);
-                    com.temog.notminelegacy.overdueoverhauls.minecart.network.MinecartNetwork.sendLinkSync(cart);
-                    offData.remove(DERAIL_TICKS);
+                    if (MinecartOverhaulConfig.DEBUG_COUPLER_BREAK.get()) {
+                        LOGGER.info("[OO Chain] Cart {} derailed for {}t in {} at {} — breaking all chains",
+                                cart.getId(), derailTicks, cart.level().dimension().location(),
+                                cart.blockPosition());
+                    }
+                    dropChainsForBrokenCart(cart, BreakReason.DERAIL);
+                    counters.derailTicks = 0;
                 }
             }
         } else {
             // Back on rail — reset derail counter
-            CompoundTag onData = cart.getPersistentData();
-            if (onData.contains(DERAIL_TICKS)) {
-                onData.remove(DERAIL_TICKS);
-            }
+            CartCounters counters = CART_COUNTERS.get(cart.getUUID());
+            if (counters != null) counters.derailTicks = 0;
         }
 
         ensureHealth(cart);
         updateLinks(cart);
-        applyPoweredRailBoost(cart);
+        boolean railPushed = applyPoweredRailBoost(cart);
 
         // Gravity: physics-based slope forces via GravityCoordinator
         // (replaces the old flat-constant DirectionController.applySlopeForce)
-        {
+        if (!hasFrontLink(cart) && !hasBackLink(cart) && !PushContacts.inContact(cart)) {
             List<AbstractMinecart> slopeTrain = getTrainCarts(cart);
             GravityCoordinator.GravityResult gravity =
                     GravityCoordinator.computeGravity(cart, slopeTrain);
@@ -472,6 +954,9 @@ public final class TrainManager {
         // Clear stale input when no passenger.
         // When a player dismounts, their last key state lingers in NBT.
         // Clear it so the cart is recognised as driverless immediately.
+        // BRAKE_TICKS is remembered first: an unridden engine controller keeps its brake
+        // ramp while a rider elsewhere in the train brakes (see riderBrake below).
+        int carriedBrakeTicks = cart.isVehicle() ? 0 : cart.getPersistentData().getInt(BRAKE_TICKS);
         if (!cart.isVehicle()) {
             CompoundTag clr = cart.getPersistentData();
             clr.putBoolean(IS_ACCEL, false);
@@ -482,14 +967,15 @@ public final class TrainManager {
         }
 
         // ── Train immobility: freeze idle linked carts ──
-        boolean inTrain = getFrontLink(cart) != null || getBackLink(cart) != null;
-        if (inTrain && isTrainIdle(cart)) {
-            // Kill all horizontal movement and cruise — the train has no driver.
+        // Controller election runs ONCE per cart per tick; idle + following derive from it.
+        List<AbstractMinecart> tickTrain = getTrainCarts(cart);
+        boolean inTrain = tickTrain.size() > 1;
+        AbstractMinecart controller = inTrain ? findController(cart) : null;
+        if (inTrain && isTrainIdle(controller, tickTrain)) {
+            // Kill all horizontal movement and cruise — the train has no driver
+            // (or coast with friction when IDLE_TRAIN_COAST is on).
             // Clearing cruise ensures re-acceleration starts fresh from kickstart.
-            Vec3 m = cart.getDeltaMovement();
-            if (Math.abs(m.x) > 0.0001 || Math.abs(m.z) > 0.0001) {
-                cart.setDeltaMovement(0, m.y, 0);
-            }
+            applyIdleVelocity(cart, railPushed);
             CompoundTag idleData = cart.getPersistentData();
             idleData.putFloat(CRUISE_SPEED, 0f);
             idleData.putBoolean(CRUISE_ACTIVE, false);
@@ -497,31 +983,36 @@ public final class TrainManager {
         }
 
         // Only the controller cart does acceleration + following for the whole train.
-        AbstractMinecart controller = findController(cart);
-        if (controller != null && controller.getUUID().equals(cart.getUUID())) {
-            updateAcceleration(cart);
-            updateTrainFollowing(cart);
-        } else if (controller == null) {
-            // Solo cart (not in a train) — can accelerate independently
-            if (!inTrain) {
-                updateAcceleration(cart);
+        if (controller == cart) {
+            boolean riderBrake = riderBrakesEngineTrain(controller, tickTrain);
+            if (riderBrake && !cart.isVehicle()) {
+                cart.getPersistentData().putInt(BRAKE_TICKS, carriedBrakeTicks);
             }
+            updateAcceleration(cart, riderBrake, true); // controller == cart: elected this tick
+            // Following runs once after constraints and the train governor.
+        } else if (!inTrain && !PushContacts.inContact(cart)) {
+            // Solo cart (not in a train) — can accelerate independently (a push group drives its carts in PushContacts)
+            updateAcceleration(cart, false, true); // solo: no controller election to conflict with
         }
 
         // ── Train speed sync ─────────────────────────────────────────────
         // Caps every cart in the train to the effective max speed.
         // Uses gentle clamping instead of ejecting passengers.
-        if (inTrain) {
-            enforceTrainSpeedSync(cart);
-        }
+        // Linked carts receive one governed path speed in solveTrains().
 
         // Driverless friction: solo undriven carts gradually slow down.
         // Skip carts in a train — following handles their velocity.
-        if (!cart.isVehicle() && !inTrain) {
+        // Skipped on ticks the additive powered-rail boost applied, and for fueled
+        // Blast Furnace engines (they own their cruise speed).  Furnace carts coast like wagons.
+        // With DRIVERLESS_FRICTION_ON_RAILS off, on-rail carts coast as in vanilla and the
+        // friction only applies to carts that are off the rails.
+        if (!cart.isVehicle() && !inTrain && !railPushed && !isFueledBlastFurnace(cart) && !PushContacts.inContact(cart)
+                && (MinecartOverhaulConfig.DRIVERLESS_FRICTION_ON_RAILS.get() || !isOnRail(cart))) {
             Vec3 frm = cart.getDeltaMovement();
             double fhs = Math.sqrt(frm.x * frm.x + frm.z * frm.z);
             if (fhs > 0.003) {
-                cart.setDeltaMovement(frm.x * 0.95, frm.y, frm.z * 0.95);
+                double friction = MinecartOverhaulConfig.DRIVERLESS_FRICTION.get();
+                cart.setDeltaMovement(frm.x * friction, frm.y, frm.z * friction);
             } else if (fhs > 0.0001) {
                 cart.setDeltaMovement(0, frm.y, 0);
             }
@@ -530,18 +1021,18 @@ public final class TrainManager {
         // ── Speed verification logging (every 2 seconds = 40 ticks) ──
         // Tracks ACTUAL position displacement, not just deltaMovement
         // (deltaMovement can be misleading if vanilla clamps the physical move).
-        CompoundTag posData = cart.getPersistentData();
-        if (cart.isVehicle()) {
-            if (cart.tickCount % 40 == 0) {
-                double prevX = posData.getDouble(PREV_POS_X);
-                double prevZ = posData.getDouble(PREV_POS_Z);
-                double dx = cart.getX() - prevX;
-                double dz = cart.getZ() - prevZ;
+        // Only computed (and the previous position only stored) when the debug flag is on.
+        if (cart.isVehicle() && cart.tickCount % 40 == 0
+                && MinecartOverhaulConfig.DEBUG_MOTION_GOVERNOR.get()) {
+            CartCounters counters = CART_COUNTERS.computeIfAbsent(cart.getUUID(), k -> new CartCounters());
+            if (counters.hasPrevPos) {
+                double dx = cart.getX() - counters.prevPosX;
+                double dz = cart.getZ() - counters.prevPosZ;
                 double displacementBps = Math.sqrt(dx * dx + dz * dz) / 40.0 * 20.0;
                 double deltaMoveBps = getSpeedBps(cart);
-                float cruiseSpd = posData.getFloat(CRUISE_SPEED);
+                float cruiseSpd = cart.getPersistentData().getFloat(CRUISE_SPEED);
                 if (displacementBps > 0.5 || cruiseSpd > 0.001f) {
-                    LOGGER.debug("[OO Speed] Cart {} | moved={} b/s | deltaM={} b/s | cruise={} b/s | vel={}",
+                    LOGGER.info("[OO Speed] Cart {} | moved={} b/s | deltaM={} b/s | cruise={} b/s | vel={}",
                             cart.getId(),
                             String.format("%.2f", displacementBps),
                             String.format("%.2f", deltaMoveBps),
@@ -550,17 +1041,74 @@ public final class TrainManager {
                                     cart.getDeltaMovement().x,
                                     cart.getDeltaMovement().z));
                 }
-                posData.putDouble(PREV_POS_X, cart.getX());
-                posData.putDouble(PREV_POS_Z, cart.getZ());
+            }
+            counters.prevPosX = cart.getX();
+            counters.prevPosZ = cart.getZ();
+            counters.hasPrevPos = true;
+        }
+    }
+
+    /** True for a fueled Blast Furnace cart only (the driverless friction / cruise-decay exemption). */
+    private static boolean isFueledBlastFurnace(AbstractMinecart cart) {
+        return cart instanceof com.temog.notminelegacy.overdueoverhauls.minecart.entity.BlastFurnaceMinecartEntity bf
+                && bf.isFueled();
+    }
+
+    /** True for a fueled Blast Furnace cart. */
+    static boolean isFueledEngine(AbstractMinecart cart) {
+        return isFueledBlastFurnace(cart);
+    }
+
+    /**
+     * True when {@code controller} is a fueled engine and a player riding any cart of the
+     * train holds that cart's brake (IS_DECEL).  Gated by RIDER_BRAKES_ENGINE_TRAINS.
+     * Rider throttle and reverse stay ignored.
+     */
+    private static boolean riderBrakesEngineTrain(AbstractMinecart controller, List<AbstractMinecart> train) {
+        if (!MinecartOverhaulConfig.RIDER_BRAKES_ENGINE_TRAINS.get()) return false;
+        if (!isFueledEngine(controller)) return false;
+        for (AbstractMinecart c : train) {
+            if (!c.getPersistentData().getBoolean(IS_DECEL)) continue;
+            for (Entity passenger : c.getPassengers()) {
+                if (passenger instanceof Player) return true;
             }
         }
+        return false;
+    }
+
+    /**
+     * Idle-train velocity handling shared by {@link #onMinecartTick} and
+     * {@link TrainWatcher}'s idle freeze.  IDLE_TRAIN_COAST off: horizontal velocity is
+     * zeroed (as before).  On: it is multiplied by DRIVERLESS_FRICTION (at most once per
+     * tick per cart, and not when {@code skipFriction}), and zeroed only below
+     * {@link #IDLE_COAST_STOP_BPT}.
+     */
+    static void applyIdleVelocity(AbstractMinecart cart, boolean skipFriction) {
+        Vec3 m = cart.getDeltaMovement();
+        if (!MinecartOverhaulConfig.IDLE_TRAIN_COAST.get()) {
+            if (Math.abs(m.x) > 0.0001 || Math.abs(m.z) > 0.0001) {
+                cart.setDeltaMovement(0, m.y, 0);
+            }
+            return;
+        }
+        double hs = Math.sqrt(m.x * m.x + m.z * m.z);
+        if (hs < IDLE_COAST_STOP_BPT) {
+            if (hs > 0.0) cart.setDeltaMovement(0, m.y, 0);
+            return;
+        }
+        if (skipFriction) return;
+        long now = cart.level().getGameTime();
+        Long last = IDLE_COAST_TICK.put(cart.getUUID(), now);
+        if (last != null && last == now) return; // friction already applied this tick
+        double friction = MinecartOverhaulConfig.DRIVERLESS_FRICTION.get();
+        cart.setDeltaMovement(m.x * friction, m.y, m.z * friction);
     }
 
     /**
      * Find the single controller cart in this train.
      * Priority order:
      * <ol>
-     *   <li>Fueled BlastFurnaceMinecartEntity (the heavier engine always wins)</li>
+     *   <li>Fueled engines: a fueled BlastFurnaceMinecartEntity</li>
      *   <li>A cart with an active passenger using accel/decel input</li>
      *   <li>If tied (2 engines or 2 riders), random pick seeded on lead-cart UUID</li>
      * </ol>
@@ -570,63 +1118,77 @@ public final class TrainManager {
     @Nullable
     public static AbstractMinecart findController(AbstractMinecart anyCart) {
         List<AbstractMinecart> train = getTrainCarts(anyCart);
-        if (train.size() <= 1) return null;
+        final int size = train.size();
+        if (size <= 1) return null;
 
-        // Priority 1: fueled blast-furnace engine(s)
-        List<AbstractMinecart> engines = new ArrayList<>();
-        for (AbstractMinecart c : train) {
-            if (c instanceof com.temog.notminelegacy.overdueoverhauls.minecart.entity.BlastFurnaceMinecartEntity bf
-                    && bf.isFueled()) {
-                engines.add(c);
-            }
-            if (c instanceof com.temog.notminelegacy.overdueoverhauls.minecart.entity.OOFurnaceMinecart fm
-                    && fm.isPushFueled()) {
-                engines.add(c);
-            }
+        // Single pass: count candidates per priority (no list allocations).
+        int bfCount = 0, riderCount = 0, cruiserCount = 0;
+        int bfFirst = -1, riderFirst = -1, cruiserFirst = -1;
+        for (int i = 0; i < size; i++) {
+            int mask = candidateMask(train.get(i), i == 0 || i == size - 1 || size <= 2);
+            if (mask == 0) continue;
+            if ((mask & CAND_BF) != 0 && bfCount++ == 0) bfFirst = i;
+            if ((mask & CAND_RIDER) != 0 && riderCount++ == 0) riderFirst = i;
+            if ((mask & CAND_CRUISER) != 0 && cruiserCount++ == 0) cruiserFirst = i;
         }
-        if (engines.size() == 1) return engines.get(0);
-        if (engines.size() > 1) {
-            // Tie-break: seeded random from lead cart UUID
-            AbstractMinecart lead = train.get(0);
-            long seed = lead.getUUID().getLeastSignificantBits();
-            return engines.get((int) (Math.abs(seed) % engines.size()));
-        }
+
+        long seed = train.get(0).getUUID().getLeastSignificantBits();
+
+        // Priority 1: fueled Blast Furnace engines
+        if (bfCount == 1) return train.get(bfFirst);
+        if (bfCount > 0) return nthCandidate(train, CAND_BF, pickIndex(seed, bfCount));
 
         // Priority 2: active rider input (end carts only — middle carts cannot drive)
-        List<AbstractMinecart> riders = new ArrayList<>();
-        for (AbstractMinecart c : train) {
-            if (!isEndCart(c, train)) continue;
-            CompoundTag data = c.getPersistentData();
-            if (data.getBoolean(IS_ACCEL) || data.getBoolean(IS_DECEL) || data.getBoolean(IS_BACKWARD)) {
-                riders.add(c);
-            }
-        }
-        if (riders.size() == 1) return riders.get(0);
-        if (riders.size() > 1) {
-            AbstractMinecart lead = train.get(0);
-            long seed = lead.getUUID().getLeastSignificantBits();
-            return riders.get((int) (Math.abs(seed) % riders.size()));
-        }
+        if (riderCount == 1) return train.get(riderFirst);
+        if (riderCount > 0) return nthCandidate(train, CAND_RIDER, pickIndex(seed, riderCount));
 
         // Priority 3: passive AFK cruise (player released keys but cruise still active)
-        // Only end carts qualify.  This keeps the train moving after W is released.
-        List<AbstractMinecart> cruisers = new ArrayList<>();
-        for (AbstractMinecart c : train) {
-            if (!isEndCart(c, train)) continue;
-            CompoundTag data = c.getPersistentData();
-            if (data.getBoolean(CRUISE_ACTIVE) && data.getFloat(CRUISE_SPEED) > 0.001f
-                    && c.isVehicle()) {
-                cruisers.add(c);
-            }
-        }
-        if (cruisers.size() == 1) return cruisers.get(0);
-        if (cruisers.size() > 1) {
-            AbstractMinecart lead = train.get(0);
-            long seed = lead.getUUID().getLeastSignificantBits();
-            return cruisers.get((int) (Math.abs(seed) % cruisers.size()));
-        }
+        if (cruiserCount == 1) return train.get(cruiserFirst);
+        if (cruiserCount > 0) return nthCandidate(train, CAND_CRUISER, pickIndex(seed, cruiserCount));
 
         // No driver - train is idle
+        return null;
+    }
+
+    private static final int CAND_BF      = 1;
+    private static final int CAND_RIDER   = 4;
+    private static final int CAND_CRUISER = 8;
+
+    /** Which controller-candidate categories this cart falls into. */
+    private static int candidateMask(AbstractMinecart c, boolean endCart) {
+        if (c instanceof com.temog.notminelegacy.overdueoverhauls.minecart.entity.BlastFurnaceMinecartEntity bf
+                && bf.isFueled()) {
+            return CAND_BF;
+        }
+        int mask = 0;
+        if (endCart) {
+            CompoundTag data = c.getPersistentData();
+            if (data.getBoolean(IS_ACCEL) || data.getBoolean(IS_DECEL) || data.getBoolean(IS_BACKWARD)) {
+                mask |= CAND_RIDER;
+            }
+            if (data.getBoolean(CRUISE_ACTIVE) && data.getFloat(CRUISE_SPEED) > 0.001f
+                    && c.isVehicle()) {
+                mask |= CAND_CRUISER;
+            }
+        }
+        return mask;
+    }
+
+    private static int pickIndex(long seed, int count) {
+        return count == 1 ? 0 : (int) (Math.abs(seed) % count);
+    }
+
+    @Nullable
+    private static AbstractMinecart nthCandidate(List<AbstractMinecart> train, int bit, int n) {
+        final int size = train.size();
+        int seen = 0;
+        for (int i = 0; i < size; i++) {
+            AbstractMinecart c = train.get(i);
+            if ((candidateMask(c, i == 0 || i == size - 1 || size <= 2) & bit) != 0) {
+                if (seen == n) return c;
+                seen++;
+            }
+        }
         return null;
     }
 
@@ -635,105 +1197,57 @@ public final class TrainManager {
      * active driver - no fueled engine and no rider providing input.
      */
     public static boolean isTrainIdle(AbstractMinecart cart) {
-        boolean inTrain = getFrontLink(cart) != null || getBackLink(cart) != null;
-        if (!inTrain) return false;
-        return findController(cart) == null;
+        if (!hasFrontLink(cart) && !hasBackLink(cart)) return false;
+        List<AbstractMinecart> train = getTrainCarts(cart);
+        if (train.size() <= 1) return false;
+        return isTrainIdle(findController(cart), train);
     }
 
-    /**
-     * Returns true if the cart is at either end of the train
-     * (front-most or back-most cart in the chain).
-     * End carts have only one link (front OR back), not both.
-     * For trains of 1-2 carts, every cart is an end cart.
-     */
-    private static boolean isEndCart(AbstractMinecart cart, List<AbstractMinecart> train) {
-        if (train.size() <= 2) return true;
-        return cart.getUUID().equals(train.get(0).getUUID())
-            || cart.getUUID().equals(train.get(train.size() - 1).getUUID());
+    /** Idle test from an already-elected controller (no second election). */
+    private static boolean isTrainIdle(@Nullable AbstractMinecart controller, List<AbstractMinecart> train) {
+        return train.size() > 1 && controller == null;
     }
 
     // ── Train speed governor ───────────────────────────────────────────
 
-    /**
-     * Soft speed governor for the entire train.  Instead of ejecting
-     * passengers on overspeed, gently clamps each cart's horizontal
-     * velocity to the effective max.
-     * <p>
-     * This runs once per tick for every cart in a train.  It ensures
-     * carriages can't drift apart due to wildly different speeds, the
-     * visual chain stays intact, and the links remain valid.
-     * <p>
-     * A 25% tolerance above the effective max is allowed to absorb
-     * momentary spikes from rail transitions and following spring
-     * corrections.  Beyond that, velocity is hard-clamped.
-     */
-    private static void enforceTrainSpeedSync(AbstractMinecart cart) {
-        // When motion governor is enabled, it handles authoritative caps;
-        // this becomes a high failsafe only.
-        double ceilingBpt;
-        if (SpeedLimitService.isGovernorEnabled()) {
-            ceilingBpt = SpeedLimitService.getFailsafeCapBpt();
-        } else {
-            double effectiveMaxBpt = getEffectiveMaxSpeed(cart);
-            ceilingBpt = effectiveMaxBpt * 1.25;
-        }
-
-        Vec3 motion = cart.getDeltaMovement();
-        double hSpeed = Math.sqrt(motion.x * motion.x + motion.z * motion.z);
-
-        if (hSpeed > ceilingBpt && hSpeed > 0.001) {
-            double clampFactor = ceilingBpt / hSpeed;
-            cart.setDeltaMovement(motion.x * clampFactor, motion.y, motion.z * clampFactor);
-        }
-    }
-
     // ── Link validation ────────────────────────────────────────────────
 
     private static void updateLinks(AbstractMinecart cart) {
-        // Validate front link
-        UUID frontUUID = getFrontLink(cart);
-        if (frontUUID != null) {
-            AbstractMinecart front = resolve(cart.level(), frontUUID);
-            if (front == null || !front.isAlive()) {
-                setFrontLink(cart, null);
-            } else if (!Objects.equals(getBackLink(front), cart.getUUID())) {
-                // Reciprocal integrity: front exists but doesn't point back at us
-                setFrontLink(cart, null);
-            }
-        }
-        // Validate back link
-        UUID backUUID = getBackLink(cart);
-        if (backUUID != null) {
-            AbstractMinecart back = resolve(cart.level(), backUUID);
-            if (back == null || !back.isAlive()) {
-                setBackLink(cart, null);
-            } else if (!Objects.equals(getFrontLink(back), cart.getUUID())) {
-                // Reciprocal integrity: back exists but doesn't point forward at us
-                setBackLink(cart, null);
-            }
-        }
+        // validateLink never clears a link merely because the partner is unresolved
+        // (unloaded); it handles dead partners, broken reciprocity and truly gone partners.
+        validateLink(cart, true);
+        validateLink(cart, false);
     }
 
     // ── Acceleration / cruise ──────────────────────────────────────────
 
-    private static void updateAcceleration(AbstractMinecart cart) {
+    /**
+     * @param riderBrake true when a rider elsewhere in an engine-driven train is braking:
+     *                   the controller runs the brake path as if it held IS_DECEL itself
+     * @param knownController true when the caller proved {@code cart} is the elected controller
+     *                        of its train this tick, or is solo (skips the canDrive re-election)
+     */
+    private static void updateAcceleration(AbstractMinecart cart, boolean riderBrake, boolean knownController) {
         CompoundTag data = cart.getPersistentData();
         boolean isAccel   = data.getBoolean(IS_ACCEL);
-        boolean isBrake   = data.getBoolean(IS_DECEL); // IS_DECEL = brake (Jump key)
+        boolean isBrake   = riderBrake || data.getBoolean(IS_DECEL); // IS_DECEL = brake (Jump key)
         boolean isBackward = data.getBoolean(IS_BACKWARD); // S key = soft reverse
         float cruiseSpeed  = data.getFloat(CRUISE_SPEED);
         boolean cruiseActive = data.getBoolean(CRUISE_ACTIVE);
 
-        double maxSpeedBpt  = getEffectiveMaxSpeed(cart);  // weight-penalized (actual speed cap)
         TrainPhysicsParams params = TrainPhysicsManager.getParams(cart);
         double soloMaxBpt   = params.vCapBaseBpt();  // solo max (bar fills to this)
         double baseAccelBpt = params.aCapUpBpt2();
 
         // Tension: heavier trains accelerate more slowly.
-        double trainMass = CartMass.getTrainMass(cart);
-        double tensionMul = 1.0 / Math.max(trainMass, 1.0);
+        double trainMass = params.totalMass();
+        // Tension model on and a linked train: the solve owns weight, so no 1/M ramp scaling here.
+        boolean tensionLinked = params.cartCount() > 1 && TrainPhysicsRegistry.tensionEnabled()
+                && !cart.level().isClientSide();
+        double tensionMul = tensionLinked ? 1.0 : 1.0 / Math.max(trainMass, 1.0);
 
-        // Above 18 b/s the throttle becomes more sensitive
+        // Above 18 b/s the cruise target is raised faster (up to 3x the base
+        // acceleration at 36 b/s), so the throttle builds speed more aggressively.
         double currentBps = cruiseSpeed * 20.0;
         double sensitivityMul = 1.0;
         if (currentBps > 18.0) {
@@ -747,7 +1261,12 @@ public final class TrainManager {
         // Brake force ramps up the longer Jump is held:
         //   First 10 ticks: gentle (0.25× base decel)
         //   10–40 ticks:    ramping to 1.5×
-        //   40+ ticks:      aggressive (3×)
+        //   40–60 ticks:    ramping to 3× (continuous, no step at tick 41)
+        //   60+ ticks:      aggressive (3×)
+        if (!isBrake && data.getInt(BRAKE_TICKS) != 0) {
+            // Not braking (own key or a rider elsewhere in the train): the ramp restarts.
+            data.putInt(BRAKE_TICKS, 0);
+        }
         if (isBrake) {
             int brakeTicks = data.getInt(BRAKE_TICKS) + 1;
             data.putInt(BRAKE_TICKS, brakeTicks);
@@ -760,6 +1279,10 @@ public final class TrainManager {
                 // Ramp from 0.25 to 1.5 over 30 ticks
                 double t = (brakeTicks - 10) / 30.0;
                 brakeMul = 0.25 + t * 1.25;
+            } else if (brakeTicks < 60) {
+                // Ramp from 1.5 to 3.0 over 20 ticks
+                double t = (brakeTicks - 40) / 20.0;
+                brakeMul = 1.5 + t * 1.5;
             } else {
                 brakeMul = 3.0;
             }
@@ -774,7 +1297,8 @@ public final class TrainManager {
             // ── Intermittent brake sound ──
             double speedBps = getSpeedBps(cart);
             if (speedBps > 1.0 && !cart.level().isClientSide()) {
-                double speedFrac = Math.min(speedBps / 36.0, 1.0);
+                double capBps = SpeedLimitService.getCapBps(cart);
+                double speedFrac = capBps > 0.001 ? Math.min(speedBps / capBps, 1.0) : 1.0;
                 int interval = (int) (20 - 14 * speedFrac);
                 if (interval < 1) interval = 1;
                 if (brakeTicks % interval == 0) {
@@ -798,6 +1322,11 @@ public final class TrainManager {
                 cart.setDeltaMovement(motion.x * dampFactor, motion.y, motion.z * dampFactor);
                 if (hSpeed * dampFactor < 0.003) {
                     cart.setDeltaMovement(0, motion.y, 0);
+                }
+                // The brake is deliberately removing speed from the whole train:
+                // tell the governor not to restore it.
+                for (AbstractMinecart c : getTrainCarts(cart)) {
+                    MotionGovernorFinalizer.markHardDecel(c);
                 }
             }
         } else if (isBackward) {
@@ -839,16 +1368,29 @@ public final class TrainManager {
             // Clear reverse state — switching from backward to forward.
             data.putBoolean(WAS_REVERSING, false);
 
-            if (!DirectionController.canDrive(cart)) {
+            if (!DirectionController.canDrive(cart, knownController)) {
                 // Failed pre-move checks — do not accelerate.
                 // If already moving, let existing cruise coast (AFK cruise).
             } else {
                 Vec3 motion = cart.getDeltaMovement();
                 double hSpeed = Math.sqrt(motion.x * motion.x + motion.z * motion.z);
 
-                if (hSpeed < 0.001 && cruiseSpeed == 0f) {
+                // A station brake hold bleeds the cruise to 0 (UnpoweredRailBrake), so a
+                // W-held rider on a rail that has just been powered departs again; while
+                // the hold is still active with leftover cruise, no kick is given.
+                if (hSpeed < 0.001 && (cruiseSpeed == 0f || !TrainBoostState.isBrakeHold(cart))) {
                     // Starting from full stop — direction change is allowed here.
                     Vec3 startDir = DirectionController.getStartDirection(cart);
+                    // Tension model: a linked train only gets the start kick when the solve says it can move.
+                    if (startDir != null && tensionLinked) {
+                        List<AbstractMinecart> kickTrain = getTrainCarts(cart);
+                        if (kickTrain.size() < 2 || TrainTension.solveTrain(kickTrain, cart, 0.0).a05() <= 0.0) {
+                            if (kickTrain.size() >= 2 && cart.getPersistentData().getBoolean(IS_ACCEL)) {
+                                TensionFeedback.cannotStart(kickTrain);
+                            }
+                            startDir = null;
+                        }
+                    }
                     if (startDir != null) {
                         double kickForce = 0.02;
                         cart.setDeltaMovement(startDir.x * kickForce, motion.y, startDir.z * kickForce);
@@ -859,7 +1401,23 @@ public final class TrainManager {
                     // but since we're moving it's false, so direction stays locked.
                 }
 
-                cruiseSpeed = (float) Math.min(cruiseSpeed + accelPerTick, soloMaxBpt);
+                // Throttle target may not run away from the real speed: it can rise at most
+                // one aCapUp step above the current speed.  The limit is expressed in cruise
+                // units (cruise is delivered scaled by weight and engine/caboose direction
+                // multipliers) and never lowers a cruise value that is already set.
+                // Tension model on a linked train: delivery is not weight or direction scaled.
+                double deliveryScale = 1.0;
+                if (!tensionLinked) {
+                    deliveryScale = weightMultiplier(trainMass);
+                    List<AbstractMinecart> throttleTrain = getTrainCarts(cart);
+                    if (throttleTrain.size() > 1) {
+                        deliveryScale *= DirectionController.getCruiseMultiplier(cart, throttleTrain);
+                    }
+                }
+                deliveryScale = Math.max(deliveryScale, 0.05);
+                double throttleLimit = (hSpeed + baseAccelBpt) / deliveryScale;
+                float raised = (float) Math.min(cruiseSpeed + accelPerTick, soloMaxBpt);
+                cruiseSpeed = Math.max(cruiseSpeed, (float) Math.min(raised, throttleLimit));
                 cruiseActive = true;
             }
         } else {
@@ -868,7 +1426,7 @@ public final class TrainManager {
 
             if (wasReversing) {
                 // BACKWARD has NO cruise lock — aggressively decay to 0
-                double reverseDecay = 0.04; // ~0.8 b/s² — stops quickly
+                double reverseDecay = 0.04; // 0.04 b/tick per tick = 16 b/s² — stops quickly
                 cruiseSpeed = (float) Math.max(cruiseSpeed - reverseDecay, 0f);
                 if (cruiseSpeed < 0.001f) {
                     cruiseActive = false;
@@ -886,9 +1444,10 @@ public final class TrainManager {
                         cart.setDeltaMovement(0, motion.y, 0);
                     }
                 }
-            } else if (!cart.isVehicle()) {
+            } else if (!cart.isVehicle() && !isFueledBlastFurnace(cart)) {
                 // FORWARD AFK cruise: maintain cruise normally.
                 // But if no passenger, decay so undriven carts slow down.
+                // Fueled Blast Furnace engines are exempt: they own their cruise value.
                 double decayPerTick = 0.02; // ~0.4 b/s per tick
                 cruiseSpeed = (float) Math.max(cruiseSpeed - decayPerTick, 0f);
                 if (cruiseSpeed < 0.001f) {
@@ -911,66 +1470,45 @@ public final class TrainManager {
     /** Apply a force to make the cart converge toward the target cruise speed.
      *  Direction is locked to current movement — no bi-directional flip. */
     private static void applyCruiseForce(AbstractMinecart cart, float targetSpeedBpt) {
+        // Tension model: a linked, forward-driven train is driven by the solve instead of the weight-scaled lock.
+        if (TrainPhysicsRegistry.tensionEnabled() && !cart.level().isClientSide()
+                && !cart.getPersistentData().getBoolean(IS_BACKWARD)
+                && !cart.getPersistentData().getBoolean(WAS_REVERSING)) {
+            List<AbstractMinecart> tensionTrain = getTrainCarts(cart);
+            if (tensionTrain.size() > 1) {
+                applyTensionDrive(cart, tensionTrain);
+                return;
+            }
+        }
         // Apply weight penalty: the bar fills to solo max, but the actual
-        // delivered speed is penalized by train length.
-        // Solo cart: 1.0x.  2-cart train: 0.95x.  3-cart: 0.90x, etc.
+        // delivered speed is scaled by weightMultiplier(totalMass) only
+        // (there is no separate per-cart train factor).
         double effectiveMaxBpt = getEffectiveMaxSpeed(cart);
         double soloMaxBpt = TrainPhysicsManager.getParams(cart).vCapBaseBpt();
         double weightScale = (soloMaxBpt > 0.001) ? effectiveMaxBpt / soloMaxBpt : 1.0;
         float scaledTarget = (float) (targetSpeedBpt * weightScale);
 
-        // Apply type-aware direction penalty (BF pulling / furnace pushing)
+        // Apply type-aware direction penalty (BF pulling)
         List<AbstractMinecart> train = getTrainCarts(cart);
         if (train.size() > 1) {
             double dirMul = DirectionController.getCruiseMultiplier(cart, train);
             scaledTarget *= (float) dirMul;
 
-            // Power cap and furnace-assist count resolved in a single pass per cart type.
-            // Each branch accumulates what it needs while iterating the train once,
-            // then applies cap scaling and speed bonus at the end.
-            int assistCount = 0;
+            // Power cap resolved in a single pass over the train for a Blast Furnace controller.
 
-            if (cart instanceof com.temog.notminelegacy.overdueoverhauls.minecart.entity.OOFurnaceMinecart) {
-                // Furnace power cap + assistant count.
-                // If a BF engine is present it overrides the furnace cap, but assistant
-                // furnaces still contribute their speed bonus below.
-                int baseCap = MinecartOverhaulConfig.FURNACE_MAX_TRAIN.get();
-                boolean controllerAtFront = DirectionController.isAtFront(cart, train);
-                double effectiveCap = controllerAtFront ? baseCap * 0.5 : baseCap;
-                boolean hasBFEngine = false;
-
-                for (AbstractMinecart c : train) {
-                    if (c.getUUID().equals(cart.getUUID())) continue;
-                    if (c instanceof com.temog.notminelegacy.overdueoverhauls.minecart.entity.BlastFurnaceMinecartEntity bf
-                            && bf.isFueled()) {
-                        hasBFEngine = true;
-                    } else if (c instanceof com.temog.notminelegacy.overdueoverhauls.minecart.entity.OOFurnaceMinecart fm
-                            && fm.isPushFueled()) {
-                        boolean assistAtFront = DirectionController.isAtFront(c, train);
-                        effectiveCap += assistAtFront ? baseCap * 0.5 : baseCap;
-                        assistCount++;
-                    }
-                }
-
-                if (!hasBFEngine && train.size() > effectiveCap) {
-                    scaledTarget *= (float) (effectiveCap / train.size());
-                }
-
-            } else if (cart instanceof com.temog.notminelegacy.overdueoverhauls.minecart.entity.BlastFurnaceMinecartEntity) {
-                // BF power cap + assistant furnace count in a single pass.
+            if (!tensionLinkedCruise(cart)
+                    && cart instanceof com.temog.notminelegacy.overdueoverhauls.minecart.entity.BlastFurnaceMinecartEntity) {
+                // BF power cap in a single pass.
                 int baseCap = MinecartOverhaulConfig.MAX_TRAIN_LENGTH.get();
                 boolean controllerAtFront = DirectionController.isAtFront(cart, train);
                 double effectiveCap = controllerAtFront ? baseCap : baseCap * 0.5;
 
                 for (AbstractMinecart c : train) {
-                    if (c.getUUID().equals(cart.getUUID())) continue;
+                    if (c == cart) continue;
                     if (c instanceof com.temog.notminelegacy.overdueoverhauls.minecart.entity.BlastFurnaceMinecartEntity bf
                             && bf.isFueled()) {
                         boolean assistAtFront = DirectionController.isAtFront(c, train);
                         effectiveCap += assistAtFront ? baseCap : baseCap * 0.5;
-                    } else if (c instanceof com.temog.notminelegacy.overdueoverhauls.minecart.entity.OOFurnaceMinecart fm
-                            && fm.isPushFueled()) {
-                        assistCount++;
                     }
                 }
 
@@ -978,20 +1516,17 @@ public final class TrainManager {
                     scaledTarget *= (float) (effectiveCap / train.size());
                 }
 
-            } else {
-                // Rider/cruise controller — only count furnace assistants for the speed bonus.
-                for (AbstractMinecart c : train) {
-                    if (c.getUUID().equals(cart.getUUID())) continue;
-                    if (c instanceof com.temog.notminelegacy.overdueoverhauls.minecart.entity.OOFurnaceMinecart fm
-                            && fm.isPushFueled()) {
-                        assistCount++;
-                    }
-                }
             }
+        }
 
-            if (assistCount > 0) {
-                double assistBpt = (com.temog.notminelegacy.overdueoverhauls.minecart.entity.BlastFurnaceMinecartEntity.BASE_ENGINE_BPS / 20.0) * assistCount;
-                scaledTarget = (float) Math.min(scaledTarget + assistBpt, effectiveMaxBpt);
+        // Boosted: a driven train may lift its cruise target toward the powered cap.
+        // Weight and direction penalties are already folded into scaledTarget above.
+        if (MinecartOverhaulConfig.BOOST_LIFTS_DRIVEN_TRAINS.get() && TrainBoostState.isBoosted(cart)) {
+            TrainPhysicsParams liftParams = TrainPhysicsManager.getParams(cart);
+            if (liftParams.vCapBaseBps() > 0.001) {
+                double lift = liftParams.vCapPoweredBps() / liftParams.vCapBaseBps();
+                scaledTarget = (float) Math.min(scaledTarget * Math.max(lift, 1.0),
+                        SpeedLimitService.getFailsafeCapBpt());
             }
         }
 
@@ -999,15 +1534,8 @@ public final class TrainManager {
         double hSpeed = Math.sqrt(motion.x * motion.x + motion.z * motion.z);
 
         if (hSpeed < 0.001) {
-            // Stationary with active cruise — direction kick via DirectionController.
-            // Only allow direction change if fully stopped (guards against external-
-            // force edge case where velocity is zero but cruise is still active).
-            if (DirectionController.canChangeDirection(cart)) {
-                Vec3 startDir = DirectionController.getStartDirection(cart);
-                if (startDir != null) {
-                    cart.setDeltaMovement(startDir.x * 0.02, motion.y, startDir.z * 0.02);
-                }
-            }
+            // Stationary with active cruise: the kick is owned by updateAcceleration
+            // (throttle) and the engines; nothing to scale here.
             return;
         }
 
@@ -1024,155 +1552,389 @@ public final class TrainManager {
         cart.setDeltaMovement(motion.x * factor, motion.y, motion.z * factor);
     }
 
+    /** True for a linked train under the tension model (reverse fall-through path of applyCruiseForce). */
+    private static boolean tensionLinkedCruise(AbstractMinecart cart) {
+        return TrainPhysicsRegistry.tensionEnabled() && !cart.level().isClientSide();
+    }
+
+    /**
+     * Tension-model drive of a linked train (DESIGN s4): below the target speed the controller's horizontal
+     * speed moves by {@code (a + a_grade) / 400} b/t per tick, where {@code a} is the cached solve at the
+     * start-of-tick horizontal speed and {@code a_grade} is the grade term {@link #solveTrains} adds back.
+     * Above the target the existing 0.9 governor stays. Horizontal b/t only.
+     */
+    private static void applyTensionDrive(AbstractMinecart cart, List<AbstractMinecart> train) {
+        Vec3 motion = cart.getDeltaMovement();
+        double h = Math.sqrt(motion.x * motion.x + motion.z * motion.z);
+        // Stationary with active cruise: the start kick is owned by updateAcceleration and the engines.
+        if (h < 0.001) return;
+
+        TrainPhysicsParams params = TrainPhysicsManager.getParams(cart);
+        double hBps = h * 20.0;
+        TrainTension.Solution sol = TrainTension.solveForDrive(train, cart, hBps);
+        boolean boosted = TrainBoostState.isBoosted(cart);
+        boolean lifted = MinecartOverhaulConfig.BOOST_LIFTS_DRIVEN_TRAINS.get() && boosted;
+        double failsafe = SpeedLimitService.getFailsafeCapBpt();
+
+        double targetBpt;
+        if (sol.hasEngine()) {
+            // The fastest fueled engine rates the train (mixed fuel), not the controller's own cruise value.
+            targetBpt = sol.maxRatedBps() / 20.0;
+            if (lifted && params.vCapBaseBps() > 0.001) {
+                targetBpt *= Math.max(params.vCapPoweredBps() / params.vCapBaseBps(), 1.0);
+            }
+        } else {
+            targetBpt = (lifted ? params.vCapPoweredBpt() : params.vCapBaseBpt());
+        }
+        targetBpt = Math.min(targetBpt, failsafe);
+
+        double next;
+        if (h > targetBpt) {
+            // Above target: the existing strong governor
+            next = h + (targetBpt - h) * 0.9;
+        } else {
+            boolean riderTrain = !sol.hasEngine();
+            if (riderTrain && !cart.getPersistentData().getBoolean(IS_ACCEL)) {
+                // No engine and no throttle: cruise holds the speed as before (grade still acts in solveTrains)
+                return;
+            }
+            TrainTension.Result r = Math.abs(sol.v - hBps) < 1.0e-9 ? sol.result : sol.at(hBps);
+            double drive = (r.a + sol.gradeLoad()) / 400.0;
+            next = Math.max(0.0, Math.min(targetBpt, h + drive));
+            // The cart's own vanilla natural slowdown (moveAlongTrack, x0.96 empty / x0.997 ridden, x0.95 in
+            // water) acts after this write; the model's rolling and air terms replace it, so pre-compensate
+            // it or the drive would be eaten (a driven 1e+1 train topped out at 4 b/s without this).
+            double slow = cart.isVehicle() ? 0.997 : 0.96;
+            if (cart.isInWater()) slow *= 0.95;
+            next /= slow;
+        }
+        double factor = next / h;
+        cart.setDeltaMovement(motion.x * factor, motion.y, motion.z * factor);
+    }
+
     // ── Train following (uni-directional from controller) ───────────────
 
+    /** Tick-local gravity snapshots, captured before any Phase-B force writes. */
+    private static final Map<AbstractMinecart, GravityCoordinator.TrainForce> TRAIN_GRAVITY = new IdentityHashMap<>();
+
     /**
-     * Uni-directional train following.  The controller drives the train;
-     * every other cart follows toward it in a chain from the controller
-     * outward.  Carts never pull backward — they only follow forward.
-     * <p>
-     * This eliminates the bi-directional "tug-of-war" that caused carts
-     * to glitch in opposite directions on the track.
+     * Stable controller-outward order, independent of entity IDs and HashSet iteration.
+     * Also snapshots gravity before any member's Phase-B drive changes its inputs.
      */
-    private static void updateTrainFollowing(AbstractMinecart cart) {
-        List<AbstractMinecart> train = getTrainCarts(cart);
-        if (train.size() <= 1) return;
-
-        AbstractMinecart controller = findController(cart);
-        if (controller == null) return; // idle train — no movement
-
-        // Find controller's index in the ordered train list
-        int ctrlIdx = -1;
-        for (int i = 0; i < train.size(); i++) {
-            if (train.get(i).getUUID().equals(controller.getUUID())) {
-                ctrlIdx = i;
-                break;
+    public static List<AbstractMinecart> prepareTrainForces(List<AbstractMinecart> carts) {
+        TRAIN_GRAVITY.clear();
+        Set<AbstractMinecart> available = Collections.newSetFromMap(new IdentityHashMap<>());
+        available.addAll(carts);
+        Set<AbstractMinecart> visited = Collections.newSetFromMap(new IdentityHashMap<>());
+        List<AbstractMinecart> seeds = new ArrayList<>(carts);
+        seeds.sort(Comparator.comparing(AbstractMinecart::getUUID));
+        List<AbstractMinecart> ordered = new ArrayList<>(carts.size());
+        for (AbstractMinecart seed : seeds) {
+            if (visited.contains(seed)) continue;
+            List<AbstractMinecart> train = getTrainCarts(seed);
+            // Tension model only: capture the per-member snapshot (mass, rating, grade, rail) once per tick.
+            if (train.size() > 1 && TrainPhysicsRegistry.tensionEnabled()) TrainTension.snapshot(train);
+            AbstractMinecart controller = findController(seed);
+            int index = controller == null ? 0 : indexOf(train, controller);
+            if (index < 0) index = 0;
+            for (int depth = 0; depth < train.size(); depth++) {
+                int[] indices = depth == 0 ? new int[]{index} : new int[]{index + depth, index - depth};
+                for (int i : indices) {
+                    if (i < 0 || i >= train.size()) continue;
+                    AbstractMinecart member = train.get(i);
+                    if (available.contains(member) && visited.add(member)) {
+                        ordered.add(member);
+                        if (train.size() > 1) TRAIN_GRAVITY.put(member,
+                                GravityCoordinator.snapshotTrainForce(member, train));
+                    }
+                }
             }
         }
-        if (ctrlIdx < 0) return;
-
-        // Carts behind the controller (higher index) — each follows the one
-        // ahead of it, cascading outward from the controller.
-        // Depth = distance from controller in the chain, used to strengthen
-        // springs for tail carts that accumulate cascading positional lag.
-        for (int i = ctrlIdx + 1; i < train.size(); i++) {
-            int depth = i - ctrlIdx;
-            followSpecificCart(train.get(i), train.get(i - 1), depth);
-        }
-
-        // Carts in front of the controller (lower index) — each follows the
-        // one behind it, cascading outward from the controller.
-        for (int i = ctrlIdx - 1; i >= 0; i--) {
-            int depth = ctrlIdx - i;
-            followSpecificCart(train.get(i), train.get(i + 1), depth);
-        }
+        return ordered;
     }
 
     /**
-     * Make {@code follower} maintain spacing relative to {@code leader}.
-     * <p>
-     * Uses a <b>rigid constraint</b> approach: the follower copies the
-     * leader's velocity exactly (so they move in lockstep), then a
-     * proportional position correction nudges the follower toward the
-     * ideal spacing.  If the gap drifts beyond a tolerance the follower
-     * is teleported directly rather than waiting for velocity to catch up.
-     * <p>
-     * Distance uses <b>3D position</b> so slope transitions (ascending /
-     * descending rails) are factored into the gap calculation.  This
-     * prevents the spring from over-correcting on slopes where horizontal
-     * distance shrinks but carts are actually at the correct spacing
-     * diagonally.
+     * Final train solve after collisions, topology changes and rail braking. Solo carts keep their
+     * existing governor path. The controller owns drive acceleration; followers own bounded spacing.
      */
-    private static void followSpecificCart(AbstractMinecart follower, AbstractMinecart leader, int depth) {
-        double targetDist = MinecartOverhaulConfig.TRAIN_CART_SPACING.get();
-
-        // Full 3D distance — accounts for elevation changes on slopes
-        double dx = leader.getX() - follower.getX();
-        double dy = leader.getY() - follower.getY();
-        double dz = leader.getZ() - follower.getZ();
-        double fullDist = Math.sqrt(dx * dx + dy * dy + dz * dz);
-
-        // Horizontal distance for direction vector (we only apply XZ velocity)
-        double horizDist = Math.sqrt(dx * dx + dz * dz);
-
-        Vec3 leaderMotion = leader.getDeltaMovement();
-        double leaderHSpeed = Math.sqrt(leaderMotion.x * leaderMotion.x
-                + leaderMotion.z * leaderMotion.z);
-
-        // Unit direction from follower toward leader (XZ only)
-        double dirX = 0, dirZ = 0;
-        if (horizDist > 0.01) {
-            dirX = dx / horizDist;
-            dirZ = dz / horizDist;
-        } else if (leaderHSpeed > 0.001) {
-            // Carts stacked — use reverse of leader velocity to separate
-            dirX = -leaderMotion.x / leaderHSpeed;
-            dirZ = -leaderMotion.z / leaderHSpeed;
+    public static void solveTrains(List<AbstractMinecart> carts) {
+        Set<AbstractMinecart> available = Collections.newSetFromMap(new IdentityHashMap<>());
+        available.addAll(carts);
+        Set<AbstractMinecart> solved = Collections.newSetFromMap(new IdentityHashMap<>());
+        for (AbstractMinecart seed : carts) {
+            if (!seed.isAlive() || solved.contains(seed)) continue;
+            List<AbstractMinecart> train = getTrainCarts(seed);
+            if (train.size() < 2) {
+                MotionGovernorFinalizer.finalize(seed);
+                solved.add(seed);
+                continue;
+            }
+            solved.addAll(train);
+            // Do not write into a loaded but non-entity-ticking portion of a train.
+            if (!available.containsAll(train)) {
+                for (AbstractMinecart member : train) {
+                    if (available.contains(member)) MotionGovernorFinalizer.finalize(member);
+                }
+                continue;
+            }
+            AbstractMinecart controller = findController(seed);
+            if (controller == null) controller = train.get(0);
+            TrainRoute.Segment segment = TrainRoute.at(controller);
+            if (segment == null) {
+                for (AbstractMinecart member : train) MotionGovernorFinalizer.finalize(member);
+                continue;
+            }
+            Vec3 travel = TrainRoute.travelTangent(controller, segment);
+            double speed = TrainRoute.pathSpeed(getHorizontalSpeed(controller), travel);
+            boolean stopped = false;
+            double constraint = Double.POSITIVE_INFINITY;
+            for (AbstractMinecart member : train) {
+                if (CrashHandler.isDoomed(member) || MotionGovernorFinalizer.hasHardConstraint(member)) {
+                    TrainRoute.Segment memberRail = TrainRoute.at(member);
+                    Vec3 memberTangent = memberRail == null ? travel : memberRail.tangent();
+                    double hardSpeed = Math.min(getHorizontalSpeed(member), MotionGovernorFinalizer.hardLimitBpt(member));
+                    if (CrashHandler.isDoomed(member)) hardSpeed = 0.0;
+                    constraint = Math.min(constraint, TrainRoute.pathSpeed(hardSpeed, memberTangent));
+                    stopped |= hardSpeed < 1.0e-6;
+                }
+                if (member.horizontalCollision && getHorizontalSpeed(member) < 0.003) stopped = true;
+            }
+            for (AbstractMinecart member : train) {
+                TrainRoute.Segment memberRail = TrainRoute.at(member);
+                if (memberRail == null) continue;
+                double hardCap = SpeedLimitService.getFailsafeCapBpt();
+                if (member.isInWater()) hardCap = Math.min(hardCap, 0.2);
+                if (controller.getPersistentData().getBoolean(IS_BACKWARD)) {
+                    hardCap = Math.min(hardCap, DirectionController.getReverseMaxBps(controller) / 20.0);
+                }
+                constraint = Math.min(constraint, TrainRoute.pathSpeed(hardCap, memberRail.tangent()));
+            }
+            boolean brake = TrainBoostState.isBrakeHold(controller);
+            if (brake) {
+                for (AbstractMinecart member : train) {
+                    TrainRoute.Segment rail = TrainRoute.at(member);
+                    if (rail != null) constraint = Math.min(constraint,
+                            TrainRoute.pathSpeed(getHorizontalSpeed(member), rail.tangent()));
+                }
+            }
+            boolean idle = isTrainIdle(findController(seed), train);
+            if (!idle && !brake && !stopped) {
+                double force = 0.0, mass = 0.0;
+                for (AbstractMinecart member : train) {
+                    GravityCoordinator.TrainForce input = TRAIN_GRAVITY.get(member);
+                    if (input != null) { force += input.weightedPathDelta(); mass += input.mass(); }
+                }
+                if (mass > 0.0) speed += force / mass;
+            }
+            speed = stopped ? 0.0 : Math.max(0.0, Math.min(speed, constraint));
+            controller.setDeltaMovement(travel.scale(speed));
+            if (stopped || brake) MotionGovernorFinalizer.markHardDecel(controller);
+            MotionGovernorFinalizer.finalizeTrain(controller);
+            speed = TrainRoute.pathSpeed(getHorizontalSpeed(controller), travel);
+            speed = Math.min(speed, constraint);
+            if (stopped) speed = 0.0;
+            controller.setDeltaMovement(travel.scale(speed));
+            int index = indexOf(train, controller);
+            // Propagate orientation, never spacing corrections, out from the controller.
+            Map<AbstractMinecart, Vec3> directions = new IdentityHashMap<>();
+            directions.put(controller, travel);
+            for (int depth = 1; depth < train.size(); depth++) {
+                for (int i : new int[]{index + depth, index - depth}) {
+                    if (i < 0 || i >= train.size()) continue;
+                    AbstractMinecart member = train.get(i);
+                    AbstractMinecart reference = train.get(i > index ? i - 1 : i + 1);
+                    Vec3 direction = followSpecificCart(member, reference, directions.get(reference), speed,
+                            !stopped && !brake, controller);
+                    directions.put(member, direction);
+                    MotionGovernorFinalizer.inheritTrainClamp(member, controller);
+                }
+            }
         }
-
-        Vec3 motion = follower.getDeltaMovement();
-
-        // Step 1: Copy leader velocity as lockstep base.
-        // This keeps the train moving as a unit without 1-tick lag.
-        double newVX = leaderMotion.x;
-        double newVZ = leaderMotion.z;
-
-        // Step 2: Soft spring correction toward ideal spacing.
-        // Use 3D distance for the error so slopes don't cause phantom
-        // over-correction.  error > 0 = too far apart, error < 0 = too close.
-        double error = fullDist - targetDist;
-
-        // Spring strength: slopes need moderate correction (not too weak
-        // to let carts drift apart, not too aggressive to fight rail physics).
-        // Flat sections can be stronger since there's no Y fighting.
-        // Depth scaling: carts further from the controller accumulate
-        // cascading positional lag — each step compounds a small residual
-        // error.  Deeper carts get progressively stronger springs to
-        // counteract this, keeping long trains (7+ carts) cohesive.
-        double depthBoost = 1.0 + depth * 0.12; // +12% per step from controller
-        double springK;
-        boolean onSlope = Math.abs(dy) > 0.3;
-        if (error < 0) {
-            // Too close — strong repulsion to prevent overlap
-            springK = Math.min((onSlope ? 0.50 : 0.65) * depthBoost, 0.90);
-        } else {
-            // Too far — pull toward leader
-            springK = Math.min((onSlope ? 0.35 : 0.45) * depthBoost, 0.80);
-        }
-
-        newVX += dirX * error * springK;
-        newVZ += dirZ * error * springK;
-
-        follower.setDeltaMovement(newVX, motion.y, newVZ);
-
-        // Step 3: Hard teleport if cart drifts too far.
-        // Base threshold is 1.6x target; deeper carts use a tighter
-        // threshold (down to 1.3x) so they snap sooner before the gap
-        // reaches chain-break distance.
-        double teleportMult = Math.max(1.6 - depth * 0.05, 1.3);
-        if (fullDist > targetDist * teleportMult && horizDist > 0.001) {
-            double snapX = leader.getX() - dirX * targetDist;
-            double snapZ = leader.getZ() - dirZ * targetDist;
-            follower.setPos(snapX, leader.getY(), snapZ);
-            follower.setDeltaMovement(leaderMotion.x, motion.y, leaderMotion.z);
-        }
+        // Unchained pushing: contacts between loose carts are detected and driven after every other writer.
+        PushContacts.tick(carts);
+        TRAIN_GRAVITY.clear();
     }
 
-    /** Legacy helper: follow front-linked neighbour. */
-    private static void followNeighbour(AbstractMinecart cart, boolean followFront) {
-        UUID linkUUID = followFront ? getFrontLink(cart) : getBackLink(cart);
-        if (linkUUID == null) return;
-        AbstractMinecart leader = resolve(cart.level(), linkUUID);
-        if (leader == null) return;
-        followSpecificCart(cart, leader, 1);
+    /**
+     * Signed route follow law. Moving corrections cannot reverse the travel sense; stationary
+     * corrections may back off to relieve compression. Only validated emergency recovery teleports.
+     */
+    private static Vec3 followSpecificCart(AbstractMinecart follower, AbstractMinecart leader,
+                                           Vec3 referenceTravel, double trainSpeed, boolean maySettle,
+                                           AbstractMinecart controller) {
+        if (!canSnapPair(follower, leader) || CrashHandler.isDoomed(follower)) return referenceTravel;
+        TrainRoute.Segment rail = TrainRoute.at(follower);
+        if (rail == null) return referenceTravel;
+        TrainRoute.Order order = TrainRoute.order(follower, leader, referenceTravel);
+        Vec3 tangent = order == null ? TrainRoute.travelTangent(follower, rail) : order.tangent();
+        double spacing = MinecartOverhaulConfig.TRAIN_CART_SPACING.get();
+        double gap = follower.position().distanceTo(leader.position());
+        double error = gap - spacing;
+        double bound = trainSpeed >= 0.05 ? 0.08 : 0.04;
+        double correction = Math.abs(error) < 0.03 ? 0.0 : Math.max(-bound, Math.min(bound, 0.35 * error));
+        // A parked train keeps its spacing (and a settling nudge must never read as "moving" to logistics);
+        // at rest only a real overlap below 0.6 S is relieved.
+        if (trainSpeed < 0.05 && gap >= 0.6 * spacing) correction = 0.0;
+        double speed = trainSpeed;
+        if (maySettle && order != null) {
+            speed -= order.ahead() * correction;
+        } else if (maySettle && gap > 1.0e-6) {
+            Vec3 radial = leader.position().subtract(follower.position()).scale(1.0 / gap);
+            double conditioning = radial.dot(tangent);
+            if (Math.abs(conditioning) >= 0.5) {
+                double euclidean = (radial.dot(referenceTravel.scale(trainSpeed)) + 0.35 * error) / conditioning;
+                speed += Math.max(-bound, Math.min(bound, euclidean - trainSpeed));
+            }
+        }
+        // At low but nonzero drive, an oversized compression correction must not reverse a cart.
+        if (trainSpeed >= 0.05) speed = Math.max(0.0, speed);
+        boolean easing = MotionGovernorFinalizer.isTrainEasing(controller);
+        if (easing) speed = trainSpeed;
+        double cap = MotionGovernorFinalizer.followCapBpt(follower, controller, bound);
+        double pathCap = TrainRoute.pathSpeed(cap, tangent);
+        if (easing) pathCap = Math.min(TrainRoute.pathSpeed(SpeedLimitService.getFailsafeCapBpt(), tangent),
+                Math.max(pathCap, trainSpeed));
+        speed = Math.max(-pathCap, Math.min(pathCap, speed));
+        if (!maySettle || MotionGovernorFinalizer.hasHardConstraint(follower)) {
+            double ownLimit = TrainRoute.pathSpeed(Math.min(getHorizontalSpeed(follower),
+                    MotionGovernorFinalizer.hardLimitBpt(follower)), tangent);
+            speed = Math.copySign(Math.min(Math.abs(speed), ownLimit), speed);
+        }
+        follower.setDeltaMovement(tangent.scale(speed));
+        if (gap > 1.75 * spacing && maySettle) recoverSpacing(follower, leader, spacing);
+        return tangent;
+    }
+
+    /** Recover only onto the pair's connected route with block and entity clearance. */
+    public static void recoverSpacing(AbstractMinecart follower, AbstractMinecart leader, double spacing) {
+        if (!canSnapPair(follower, leader) || CrashHandler.isDoomed(follower)) return;
+        Vec3 coupled = coupledPoint(follower, leader, spacing);
+        Vec3 point = coupled == null ? null : TrainRoute.recoveryPoint(follower, leader, coupled);
+        if (point == null) return;
+        var box = follower.getBoundingBox().move(point.subtract(follower.position()));
+        if (!follower.level().noCollision(follower, box)) return;
+        follower.setPos(point.x, point.y, point.z);
+        follower.hasImpulse = true;
+        noteSpacingSnap(follower.getId());
+    }
+
+    /** A recently derailed cart uses free movement even if its column still contains a rail. */
+    public static boolean isRailDetached(AbstractMinecart cart) {
+        return recentlyDerailed(cart.getId(), cart.level().getGameTime());
+    }
+
+    /** A walker departure is authoritative: sever links before a later spacing pass can repair them. */
+    public static void onRailDeparture(AbstractMinecart cart) {
+        DERAIL_MARK.put(cart.getId(), cart.level().getGameTime());
+        cart.getPersistentData().putFloat(CRUISE_SPEED, 0.0F);
+        cart.getPersistentData().putBoolean(CRUISE_ACTIVE, false);
+        if (hasFrontLink(cart) || hasBackLink(cart)) dropChainsForBrokenCart(cart, BreakReason.DERAIL);
+    }
+
+    // Test seam: cheap counter of spacing snaps / pushes (followSpecificCart + TrainWatcher.enforceCartPairSpacing),
+    // plus a small ring of the snapped carts' entity ids so concurrent trains can be told apart.
+    private static long spacingSnaps = 0L;
+    private static final int[] SNAP_IDS = new int[16];
+
+    /** Test seam: number of spacing snaps/pushes since the last {@link #resetSpacingSnapCount()}. */
+    public static long getSpacingSnapCount() { return spacingSnaps; }
+
+    /** Test seam: entity id of the cart moved by snap number {@code index} (counter value at that snap; ring of the last 16). */
+    public static int getSpacingSnapCartId(long index) { return SNAP_IDS[(int) (index & 15L)]; }
+
+    /** Test seam: reset the spacing snap counter. */
+    public static void resetSpacingSnapCount() { spacingSnaps = 0L; }
+
+    /** Count one spacing snap (also called from {@code TrainWatcher.enforceCartPairSpacing}). */
+    static void noteSpacingSnap(int cartId) {
+        SNAP_IDS[(int) (spacingSnaps & 15L)] = cartId;
+        spacingSnaps++;
+    }
+
+    /**
+     * Spacing snaps and pushes only repair a train that is still riding its rails.  A cart that has left them
+     * (a high-speed derail at a crest or bend) is never teleported back; the derail handling breaks its chains.
+     */
+    static boolean canSnapPair(AbstractMinecart follower, AbstractMinecart leader) {
+        long now = follower.level().getGameTime();
+        double dx = leader.getX() - follower.getX();
+        double dz = leader.getZ() - follower.getZ();
+        double dy = leader.getY() - follower.getY();
+        double horiz = Math.sqrt(dx * dx + dz * dz);
+        // Off the rails, or an elevation angle no rail can have (steeper than ~51 degrees): airborne / derailed.
+        // Remember it for a while so a cart that lands back on a rail is not snapped to its old neighbour either.
+        boolean followerOff = !isOnRail(follower), leaderOff = !isOnRail(leader);
+        if (followerOff || leaderOff || Math.abs(dy) > horiz * 1.25 + 0.5) {
+            if (DERAIL_MARK.size() > 256) DERAIL_MARK.values().removeIf(m -> now - m >= DERAIL_MARK_TICKS);
+            // Mark only the cart(s) that left the rail; an elevation-only failure marks both.
+            boolean both = !followerOff && !leaderOff;
+            if (followerOff || both) DERAIL_MARK.put(follower.getId(), now);
+            if (leaderOff || both) DERAIL_MARK.put(leader.getId(), now);
+            return false;
+        }
+        return !recentlyDerailed(follower.getId(), now) && !recentlyDerailed(leader.getId(), now);
+    }
+
+    private static final Map<Integer, Long> DERAIL_MARK = new HashMap<>();
+    private static final long DERAIL_MARK_TICKS = 100L;
+
+    private static boolean recentlyDerailed(int cartId, long now) {
+        Long m = DERAIL_MARK.get(cartId);
+        if (m == null) return false;
+        if (now - m < DERAIL_MARK_TICKS) return true;
+        DERAIL_MARK.remove(cartId);
+        return false;
+    }
+
+    /**
+     * The point at 3D distance {@code spacing} from {@code leader} along the
+     * leader-to-follower line, i.e. where a snapped follower should sit so its
+     * 3D centre gap equals the spring's target.  Uses the 3D definition of
+     * "coupled" everywhere so slopes do not recreate the stretch they correct.
+     * Returns {@code null} when the two centres coincide (degenerate direction);
+     * callers then fall back to the horizontal construction.
+     */
+    static Vec3 coupledPoint(AbstractMinecart follower, AbstractMinecart leader, double spacing) {
+        double dx = follower.getX() - leader.getX();
+        double dy = follower.getY() - leader.getY();
+        double dz = follower.getZ() - leader.getZ();
+        double len = Math.sqrt(dx * dx + dy * dy + dz * dz);
+        if (len < 0.01) return null;
+        double k = spacing / len;
+        return new Vec3(leader.getX() + dx * k, leader.getY() + dy * k, leader.getZ() + dz * k);
+    }
+
+    /**
+     * Choose the Y for a rail-aware snap: the follower's own Y first, then the leader's.
+     * Returns NaN when neither has a rail at, below or above the target column.
+     */
+    static double pickSnapY(AbstractMinecart follower, AbstractMinecart leader, double x, double z) {
+        return pickSnapY(follower, leader, x, Double.NaN, z);
+    }
+
+    /** As the 4-argument form, but tries {@code preferredY} (the 3D coupled point's Y) first when not NaN. */
+    static double pickSnapY(AbstractMinecart follower, AbstractMinecart leader, double x, double preferredY, double z) {
+        Level level = follower.level();
+        if (!Double.isNaN(preferredY) && hasRailAround(level, x, preferredY, z)) return preferredY;
+        double fy = follower.getY();
+        if (hasRailAround(level, x, fy, z)) return fy;
+        double ly = leader.getY();
+        if (hasRailAround(level, x, ly, z)) return ly;
+        return Double.NaN;
+    }
+
+    /** True if a rail block exists at the position containing (x, y, z) or directly below / above it. */
+    static boolean hasRailAround(Level level, double x, double y, double z) {
+        BlockPos pos = BlockPos.containing(x, y, z);
+        return level.getBlockState(pos).getBlock() instanceof BaseRailBlock
+                || level.getBlockState(pos.below()).getBlock() instanceof BaseRailBlock
+                || level.getBlockState(pos.above()).getBlock() instanceof BaseRailBlock;
     }
 
     // ════════════════════════════════════════════════════════════════════
     //  Speed helpers
     // ════════════════════════════════════════════════════════════════════
 
-    /** Absolute physical ceiling — no cart may exceed this. */
-    private static final double ABSOLUTE_MAX_BPS = 64.0;
     /** Powered rail boost multiplier applied once per rail block. */
     private static final double POWERED_RAIL_BOOST = 1.33;
 
@@ -1188,25 +1950,38 @@ public final class TrainManager {
         TrainPhysicsParams params = TrainPhysicsManager.getParams(cart);
         double maxBps = params.vCapBaseBps();
 
-        // Apply weight penalty using per-cart mass system.
-        // Reference mass = 1.0 (empty rideable).  Every unit of mass
-        // beyond that reduces the cap by WEIGHT_SPEED_PENALTY%.
-        double trainMass = CartMass.getTrainMass(cart);
+        // Tension model: a linked train is limited by the solve, not a weight scale (powered cap when boosted).
+        if (params.cartCount() > 1 && TrainPhysicsRegistry.tensionEnabled() && !cart.level().isClientSide()) {
+            return (TrainBoostState.isBoosted(cart) ? params.vCapPoweredBps() : maxBps) / 20.0;
+        }
+
+        // Apply weight penalty using the per-cart mass system (train mass is
+        // aggregated once per tick in the physics params).
+        maxBps *= weightMultiplier(params.totalMass());
+
+        return maxBps / 20.0; // blocks/sec → blocks/tick
+    }
+
+    /**
+     * Speed multiplier for a train of the given total mass.
+     * Reference mass = 1.0 (empty rideable).  Every unit of mass beyond that
+     * reduces the cap by WEIGHT_SPEED_PENALTY%, floored at 20% speed.
+     * This is the single weight formula used by {@link #getEffectiveMaxSpeed}.
+     */
+    public static double weightMultiplier(double trainMass) {
         if (trainMass > 1.0) {
             double penaltyPerUnit = MinecartOverhaulConfig.WEIGHT_SPEED_PENALTY.get() / 100.0;
             double totalPenalty = penaltyPerUnit * (trainMass - 1.0);
-            double multiplier = Math.max(1.0 - totalPenalty, 0.2); // floor at 20% speed
-            maxBps *= multiplier;
+            return Math.max(1.0 - totalPenalty, 0.2); // floor at 20% speed
         }
-
-        return maxBps / 20.0; // blocks/sec → blocks/tick
+        return 1.0;
     }
 
     /**
      * Apply a one-time speed boost when the cart enters a new active
      * powered rail block.
      * <p>
-     * <b>Engine carts</b> (BlastFurnaceMinecartEntity, OOFurnaceMinecart)
+     * <b>Engine carts</b> (BlastFurnaceMinecartEntity)
      * only receive a boost if their current speed is at or above the
      * configured {@link MinecartOverhaulConfig#ENGINE_MIN_SPEED_FOR_BOOST}
      * threshold.  This prevents powered rails from launching a stationary
@@ -1214,42 +1989,55 @@ public final class TrainManager {
      * <p>
      * <b>Normal carts</b> receive the full boost with no minimum-speed gate.
      */
-    private static void applyPoweredRailBoost(AbstractMinecart cart) {
-        BlockState rail = cart.level().getBlockState(cart.blockPosition());
-        boolean onPoweredRail = rail.getBlock() instanceof PoweredRailBlock
-                && rail.hasProperty(PoweredRailBlock.POWERED)
-                && rail.getValue(PoweredRailBlock.POWERED);
+    private static boolean applyPoweredRailBoost(AbstractMinecart cart) {
+        var entries = com.temog.notminelegacy.overdueoverhauls.minecart.entity.RailWalker.entries(cart);
+        if (entries.isEmpty()) {
+            BlockPos pos = RailQueries.railPos(cart);
+            if (pos == null) pos = cart.blockPosition();
+            return applyPoweredRailBoost(cart, pos, cart.level().getBlockState(pos), false);
+        }
+        boolean additive = false;
+        for (var entry : entries) additive |= applyPoweredRailBoost(cart, entry.pos(), entry.state(), true);
+        return additive;
+    }
 
+    /** Consume one immutable entry snapshot, retaining once-per-position state and all boost gates. */
+    private static boolean applyPoweredRailBoost(AbstractMinecart cart, BlockPos pos, BlockState rail,
+                                                  boolean traversed) {
+        if (!cart.shouldDoRailFunctions()) return false;
+        boolean onPoweredRail = RailQueries.poweredRailState(rail) == RailQueries.Powered.POWERED;
         CompoundTag data = cart.getPersistentData();
-        long currentPosKey = cart.blockPosition().asLong();
+        long currentPosKey = pos.asLong();
 
         if (!onPoweredRail) {
             // Clear last boost position so the same rail can boost again on re-entry
             data.remove(LAST_BOOST_POS);
-            return;
+            return false;
         }
+
+        // Optional vanilla-style push for driverless carts (every tick on the rail).
+        boolean additive = applyAdditiveRailBoost(cart);
 
         // Only boost once per block position
         if (data.contains(LAST_BOOST_POS) && data.getLong(LAST_BOOST_POS) == currentPosKey) {
-            return;
+            return additive;
         }
         data.putLong(LAST_BOOST_POS, currentPosKey);
 
         Vec3 motion = cart.getDeltaMovement();
         double hSpeed = Math.sqrt(motion.x * motion.x + motion.z * motion.z);
-        if (hSpeed < 0.001) return; // don't boost a stationary cart (avoid NaN)
+        if (hSpeed < 0.001) return additive; // don't boost a stationary cart (avoid NaN)
 
         // ── Engine min-speed gate ──────────────────────────────────
         // Engine carts must already be moving above a configurable speed
         // before powered rails provide an assist.  This prevents free
         // launches from standstill — engines must earn their speed first.
-        boolean isEngine = cart instanceof com.temog.notminelegacy.overdueoverhauls.minecart.entity.BlastFurnaceMinecartEntity
-                        || cart instanceof com.temog.notminelegacy.overdueoverhauls.minecart.entity.OOFurnaceMinecart;
+        boolean isEngine = cart instanceof com.temog.notminelegacy.overdueoverhauls.minecart.entity.BlastFurnaceMinecartEntity;
         if (isEngine) {
             double minBps = MinecartOverhaulConfig.ENGINE_MIN_SPEED_FOR_BOOST.get();
             double hSpeedBps = hSpeed * 20.0;
             if (hSpeedBps < minBps) {
-                return; // engine too slow — no powered-rail assist
+                return additive; // engine too slow — no powered-rail assist
             }
         }
 
@@ -1260,16 +2048,60 @@ public final class TrainManager {
         float cruiseSpeed = data.getFloat(CRUISE_SPEED);
         boolean cruiseActive = data.getBoolean(CRUISE_ACTIVE);
         if (cruiseActive && cruiseSpeed > 0.001f) {
-            ceiling = Math.min(ceiling, cruiseSpeed);
+            double driven = cruiseSpeed;
+            if (MinecartOverhaulConfig.BOOST_LIFTS_DRIVEN_TRAINS.get() && TrainBoostState.isBoosted(cart)) {
+                // Only a boosted train may lift its cruise ceiling, and by the same ratio
+                // applyCruiseForce uses, so rails and cruise force aim at one speed
+                // (no sawtooth for a slow-cruise engine or rider).
+                TrainPhysicsParams boostParams = TrainPhysicsManager.getParams(cart);
+                if (boostParams.vCapBaseBps() > 0.001) {
+                    double lift = boostParams.vCapPoweredBps() / boostParams.vCapBaseBps();
+                    driven = Math.max(driven, driven * lift);
+                }
+            }
+            ceiling = Math.min(ceiling, driven);
         }
 
         // Scale boost by rail alignment with travel direction
-        double alignment = DirectionController.getPoweredRailAlignment(cart);
+        // A traversed rail was entered along its own tangent, even if the cart has since turned.
+        double alignment = traversed ? 1.0 : DirectionController.getPoweredRailAlignment(cart);
         double effectiveBoost = 1.0 + (POWERED_RAIL_BOOST - 1.0) * alignment;
         double boostedSpeed = Math.min(hSpeed * effectiveBoost, ceiling);
-        if (boostedSpeed <= hSpeed) return; // already at or above ceiling
+        if (boostedSpeed <= hSpeed) return additive; // already at or above ceiling
         double scale = boostedSpeed / hSpeed;
         cart.setDeltaMovement(motion.x * scale, motion.y, motion.z * scale);
+        return additive;
+    }
+
+    /**
+     * Additive powered-rail push (POWERED_RAIL_ADDITIVE_BOOST bpt per tick) for a driverless
+     * cart (no elected controller) that is already moving on an active powered rail, along its
+     * current horizontal motion direction, never above the base cap.  Off at the default 0.0.
+     *
+     * @return true when the cart qualified this tick (the caller then skips driverless friction)
+     */
+    private static boolean applyAdditiveRailBoost(AbstractMinecart cart) {
+        double add = MinecartOverhaulConfig.POWERED_RAIL_ADDITIVE_BOOST.get();
+        if (add <= 0.0) return false;
+
+        Vec3 motion = cart.getDeltaMovement();
+        double hSpeed = Math.sqrt(motion.x * motion.x + motion.z * motion.z);
+        if (hSpeed <= 0.001) return false;
+        // Genuinely unridden, unpowered carts only: a player-ridden solo cart or a fueled
+        // engine already has its own driver (findController is null for solo carts).
+        for (net.minecraft.world.entity.Entity passenger : cart.getPassengers()) {
+            if (passenger instanceof net.minecraft.world.entity.player.Player) return false;
+        }
+        if (isFueledEngine(cart)) return false;
+        if (findController(cart) != null) return false;
+
+        double cap = SpeedLimitService.getBaseCapBpt(cart);
+        double newSpeed = Math.max(hSpeed, Math.min(hSpeed + add, cap));
+        if (newSpeed > hSpeed) {
+            double scale = newSpeed / hSpeed;
+            cart.setDeltaMovement(motion.x * scale, motion.y, motion.z * scale);
+        }
+        return true;
     }
 
     /** Current horizontal speed of a cart in blocks/tick. */
@@ -1322,9 +2154,9 @@ public final class TrainManager {
             return switch (shape) {
                 case NORTH_SOUTH, ASCENDING_NORTH, ASCENDING_SOUTH -> new Vec3(0, 0, 1);
                 case EAST_WEST, ASCENDING_EAST, ASCENDING_WEST -> new Vec3(1, 0, 0);
-                // Curves: pick the dominant axis
-                case SOUTH_EAST, NORTH_WEST -> new Vec3(0.707, 0, 0.707);
-                case SOUTH_WEST, NORTH_EAST -> new Vec3(-0.707, 0, 0.707);
+                // Curves: diagonal tangent of the connecting arc
+                case SOUTH_EAST, NORTH_WEST -> new Vec3(0.707, 0, -0.707);
+                case SOUTH_WEST, NORTH_EAST -> new Vec3(0.707, 0, 0.707);
             };
         }
 

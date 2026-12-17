@@ -71,11 +71,21 @@ public final class TrainPhysicsModifiers {
         return tag;
     }
 
+    /** Multiplier sanity range applied on load. */
+    private static final double MUL_MIN = 0.0;
+    private static final double MUL_MAX = 10.0;
+
+    /** NaN/Infinite -> default 1.0, otherwise clamp to [0, 10]. */
+    private static double sanitizeMultiplier(double v) {
+        if (Double.isNaN(v) || Double.isInfinite(v)) return 1.0;
+        return Math.max(MUL_MIN, Math.min(v, MUL_MAX));
+    }
+
     public static TrainPhysicsModifiers load(CompoundTag tag) {
         TrainPhysicsModifiers m = new TrainPhysicsModifiers();
-        if (tag.contains(TAG_TRACTION_MUL))  m.tractionMultiplier    = tag.getDouble(TAG_TRACTION_MUL);
-        if (tag.contains(TAG_RESIST_MUL))    m.resistanceMultiplier  = tag.getDouble(TAG_RESIST_MUL);
-        if (tag.contains(TAG_BRAKE_MUL))     m.brakeMultiplier       = tag.getDouble(TAG_BRAKE_MUL);
+        if (tag.contains(TAG_TRACTION_MUL))  m.tractionMultiplier    = sanitizeMultiplier(tag.getDouble(TAG_TRACTION_MUL));
+        if (tag.contains(TAG_RESIST_MUL))    m.resistanceMultiplier  = sanitizeMultiplier(tag.getDouble(TAG_RESIST_MUL));
+        if (tag.contains(TAG_BRAKE_MUL))     m.brakeMultiplier       = sanitizeMultiplier(tag.getDouble(TAG_BRAKE_MUL));
         if (tag.contains(TAG_VCAP_BASE))     m.vCapBaseOverrideBps   = tag.getDouble(TAG_VCAP_BASE);
         if (tag.contains(TAG_VCAP_POWERED))  m.vCapPoweredOverrideBps = tag.getDouble(TAG_VCAP_POWERED);
         if (tag.contains(TAG_ACAP_UP))       m.aCapUpOverrideBps2    = tag.getDouble(TAG_ACAP_UP);

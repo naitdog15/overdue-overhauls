@@ -1,5 +1,7 @@
 package com.temog.notminelegacy.overdueoverhauls;
 
+import com.temog.notminelegacy.overdueoverhauls.compat.NekomasFixedCompat;
+
 import com.temog.notminelegacy.overdueoverhauls.aquatic.TropicalFishDolphinGuidanceConfig;
 import com.mojang.logging.LogUtils;
 import com.temog.notminelegacy.overdueoverhauls.config.ArmorEnchantConfig;
@@ -12,10 +14,10 @@ import com.temog.notminelegacy.overdueoverhauls.minecart.MinecartOverhaulConfig;
 import com.temog.notminelegacy.overdueoverhauls.minecart.network.MinecartNetwork;
 import com.temog.notminelegacy.overdueoverhauls.registry.OOBlocks;
 import com.temog.notminelegacy.overdueoverhauls.registry.OOEnchantments;
+import com.temog.notminelegacy.overdueoverhauls.registry.OOMenus;
 import com.temog.notminelegacy.overdueoverhauls.registry.OOEntities;
 import com.temog.notminelegacy.overdueoverhauls.registry.OOItems;
 import com.temog.notminelegacy.overdueoverhauls.registry.OORecipes;
-import com.temog.notminelegacy.overdueoverhauls.registry.OOMenus;
 import com.temog.notminelegacy.overdueoverhauls.registry.OOSounds;
 
 import net.minecraft.world.item.CreativeModeTabs;
@@ -48,8 +50,8 @@ public class OverdueOverhauls {
         OORecipes.register(modEventBus);
         OOEntities.register(modEventBus);
         OOSounds.register(modEventBus);
-        OOMenus.register(modEventBus);
         OOEnchantments.register(modEventBus);
+        OOMenus.register(modEventBus);
 
         modEventBus.addListener(this::commonSetup);
         // Lets other modules widen Reach's targets over InterModComms (see ReachEnchantHooks).
@@ -99,7 +101,7 @@ public class OverdueOverhauls {
 
     private void addCreativeTabItems(BuildCreativeModeTabContentsEvent event) {
         // Add glow torch after soul torches in the functional blocks tab
-        if (event.getTabKey() == CreativeModeTabs.FUNCTIONAL_BLOCKS) {
+        if (event.getTabKey() == CreativeModeTabs.FUNCTIONAL_BLOCKS && !NekomasFixedCompat.isLoaded()) {
             event.accept(OOBlocks.GLOW_TORCH_ITEM.get());
         }
         // Add blast furnace minecart to the transportation tab alongside other minecarts

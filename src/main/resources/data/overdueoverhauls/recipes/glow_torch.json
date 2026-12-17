@@ -1,4 +1,7 @@
 {
+  "conditions": [
+    { "type": "forge:not", "value": { "type": "forge:mod_loaded", "modid": "nekomasfixed" } }
+  ],
   "type": "minecraft:crafting_shaped",
   "pattern": [
     "G",

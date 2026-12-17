@@ -1,8 +1,8 @@
 package com.temog.notminelegacy.overdueoverhauls.minecart.physics;
 
 import com.temog.notminelegacy.overdueoverhauls.minecart.MinecartOverhaulConfig;
+import com.temog.notminelegacy.overdueoverhauls.minecart.RailQueries;
 import net.minecraft.world.entity.vehicle.AbstractMinecart;
-import net.minecraft.world.level.block.PoweredRailBlock;
 import net.minecraft.world.level.block.state.BlockState;
 
 /**
@@ -41,7 +41,7 @@ public final class SpeedLimitService {
         double capBps = boosted ? params.vCapPoweredBps() : params.vCapBaseBps();
         // Safety clamp against global max
         capBps = Math.min(capBps, params.globalMaxCapBps());
-        return capBps / 20.0;
+        return Math.min(capBps / 20.0, FAILSAFE_CAP_BPT);
     }
 
     /**
@@ -54,7 +54,7 @@ public final class SpeedLimitService {
     /**
      * High failsafe cap for Phase-A clamps (moveAlongTrack).
      * Always 64 b/s = 3.2 bpt.  This prevents runaway but does NOT
-     * enforce the real 36/48 caps — the finalizer handles that.
+     * enforce the real profile caps — the finalizer handles that.
      */
     public static double getFailsafeCapBpt() {
         return FAILSAFE_CAP_BPT;
@@ -66,15 +66,6 @@ public final class SpeedLimitService {
      */
     public static boolean isGovernorEnabled() {
         return MinecartOverhaulConfig.USE_MOTION_GOVERNOR.get();
-    }
-
-    /**
-     * Returns the appropriate cap for a Phase-B clamp site:
-     * - If governor enabled: failsafe only (let finalizer do real cap)
-     * - If governor disabled: real cap
-     */
-    public static double getEffectiveClampBpt(AbstractMinecart cart) {
-        return isGovernorEnabled() ? FAILSAFE_CAP_BPT : getCapBpt(cart);
     }
 
     // ── Helpers ────────────────────────────────────────────────────────
@@ -91,25 +82,17 @@ public final class SpeedLimitService {
      */
     public static double getBaseCapBpt(AbstractMinecart cart) {
         TrainPhysicsParams params = TrainPhysicsManager.getParams(cart);
-        return Math.min(params.vCapBaseBps(), params.globalMaxCapBps()) / 20.0;
+        return Math.min(Math.min(params.vCapBaseBps(), params.globalMaxCapBps()) / 20.0,
+                FAILSAFE_CAP_BPT);
     }
 
     /**
-     * Boosted speed cap in blocks/tick for the cart's train.
-     */
-    public static double getBoostedCapBpt(AbstractMinecart cart) {
-        TrainPhysicsParams params = TrainPhysicsManager.getParams(cart);
-        return Math.min(params.vCapPoweredBps(), params.globalMaxCapBps()) / 20.0;
-    }
-
-    /**
-     * Whether the cart is currently sitting on an active powered rail.
-     * Uses the same detection as TrainManager.applyPoweredRailBoost().
+     * Whether the cart is currently sitting on an active powered rail
+     * (activator rails never count).
      */
     public static boolean isOnActivePoweredRail(AbstractMinecart cart) {
-        BlockState rail = cart.level().getBlockState(cart.blockPosition());
-        return rail.getBlock() instanceof PoweredRailBlock
-                && rail.hasProperty(PoweredRailBlock.POWERED)
-                && rail.getValue(PoweredRailBlock.POWERED);
+        BlockState rail = RailQueries.railState(cart);
+        return rail != null
+                && RailQueries.poweredRailState(rail) == RailQueries.Powered.POWERED;
     }
 }

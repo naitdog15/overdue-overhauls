@@ -1,18 +1,26 @@
 package com.temog.notminelegacy.overdueoverhauls.minecart.entity;
 
 import com.mojang.datafixers.util.Pair;
+import com.temog.notminelegacy.overdueoverhauls.minecart.TrainManager;
+import com.temog.notminelegacy.overdueoverhauls.minecart.GravityCoordinator;
 
 import net.minecraft.core.BlockPos;
 import net.minecraft.core.Direction;
 import net.minecraft.core.Vec3i;
+import net.minecraft.network.chat.Component;
+import net.minecraft.server.level.ServerPlayer;
 import net.minecraft.util.Mth;
+import net.minecraft.world.entity.Entity;
 import net.minecraft.world.entity.vehicle.AbstractMinecart;
+import net.minecraft.world.item.ItemStack;
 import net.minecraft.world.level.block.BaseRailBlock;
 import net.minecraft.world.level.block.PoweredRailBlock;
 import net.minecraft.world.level.block.state.BlockState;
 import net.minecraft.world.level.block.state.properties.RailShape;
 import net.minecraft.world.phys.Vec3;
 
+import java.util.Collections;
+import java.util.EnumMap;
 import java.util.Map;
 
 /**
@@ -26,7 +34,22 @@ import java.util.Map;
  */
 public final class OOMinecartUtil {
 
+    /** Max blocks-per-tick on rails (64 b/s), shared by the OO carts. */
+    public static final double MAX_BPT = 64.0 / 20.0;
+
+    /** Max blocks-per-tick while in water. */
+    public static final double WATER_BPT = 0.2;
+
+    /** Shared rail-shape exit-vector map. */
+    public static final Map<RailShape, Pair<Vec3i, Vec3i>> EXITS = buildExits();
+
     private OOMinecartUtil() {}
+
+    private static Map<RailShape, Pair<Vec3i, Vec3i>> buildExits() {
+        Map<RailShape, Pair<Vec3i, Vec3i>> m = new EnumMap<>(RailShape.class);
+        populateExits(m);
+        return Collections.unmodifiableMap(m);
+    }
 
     /** Populates the rail-shape exit-vector map (same as vanilla's private EXITS). */
     public static void populateExits(Map<RailShape, Pair<Vec3i, Vec3i>> m) {
@@ -66,6 +89,13 @@ public final class OOMinecartUtil {
                                        Map<RailShape, Pair<Vec3i, Vec3i>> exits,
                                        double maxBpt,
                                        Runnable applySlowdown) {
+        if (TrainManager.isRailDetached(cart)) {
+            // Retain inertia/gravity after departure; a rail in this column cannot reattach the cart.
+            cart.move(net.minecraft.world.entity.MoverType.SELF, cart.getDeltaMovement());
+            cart.setDeltaMovement(cart.getDeltaMovement().scale(cart.onGround() ? 0.5 : 0.95));
+            return;
+        }
+        if (RailWalker.move(cart, p_pos, maxBpt, applySlowdown)) return;
         cart.resetFallDistance();
         double d0 = cart.getX();
         double d1 = cart.getY();
@@ -153,7 +183,11 @@ public final class OOMinecartUtil {
             Vec3 vec34 = cart.getDeltaMovement();
             double d18 = vec34.horizontalDistance();
             if (d18 > 0.0) {
-                cart.setDeltaMovement(vec34.multiply((d18 + d17) / d18, 1.0, (d18 + d17) / d18));
+                if (TrainManager.hasFrontLink(cart) || TrainManager.hasBackLink(cart)) {
+                    GravityCoordinator.recordHeightEnergy(cart, d17);
+                } else {
+                    cart.setDeltaMovement(vec34.multiply((d18 + d17) / d18, 1.0, (d18 + d17) / d18));
+                }
             }
             cart.setPos(cart.getX(), vec33.y, cart.getZ());
         }
@@ -163,7 +197,11 @@ public final class OOMinecartUtil {
         if (j != p_pos.getX() || i != p_pos.getZ()) {
             Vec3 vec35 = cart.getDeltaMovement();
             double d26 = vec35.horizontalDistance();
-            cart.setDeltaMovement(d26 * (double) (j - p_pos.getX()), vec35.y, d26 * (double) (i - p_pos.getZ()));
+            // Legacy fallback also preserves magnitude at diagonal block crossings.
+            double axisX = Integer.signum(j - p_pos.getX());
+            double axisZ = Integer.signum(i - p_pos.getZ());
+            double length = Math.sqrt(axisX * axisX + axisZ * axisZ);
+            cart.setDeltaMovement(d26 * axisX / length, vec35.y, d26 * axisZ / length);
         }
 
         if (cart.shouldDoRailFunctions()) {
@@ -189,6 +227,25 @@ public final class OOMinecartUtil {
                     return;
                 }
                 cart.setDeltaMovement(d20, vec37.y, d21);
+            }
+        }
+    }
+
+    /**
+     * Stacks that must not be swallowed by the non-GUI fuel paths (hand
+     * interact, dropped-item pickup, automation): damageable tools, enchanted or renamed items.
+     */
+    public static boolean isGuiOnlyFuelStack(ItemStack stack) {
+        return stack.isDamageableItem() || stack.isEnchanted() || stack.hasCustomHoverName();
+    }
+
+    /** Tells every player riding any cart of {@code cart}'s train that the engine ran dry. */
+    public static void notifyTrainOutOfFuel(AbstractMinecart cart) {
+        if (cart.level().isClientSide()) return;
+        Component msg = Component.translatable("message.overdueoverhauls.minecart.engine_out_of_fuel");
+        for (AbstractMinecart c : TrainManager.getTrainCarts(cart)) {
+            for (Entity rider : c.getPassengers()) {
+                if (rider instanceof ServerPlayer sp) sp.displayClientMessage(msg, true);
             }
         }
     }

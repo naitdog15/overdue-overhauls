@@ -5,6 +5,12 @@ package com.temog.notminelegacy.overdueoverhauls.minecart.physics;
  * Profiles are loaded from the {@link TrainPhysicsRegistry} (built-in or JSON).
  * All speed values are in blocks/second; tick conversion happens in
  * {@link TrainPhysicsParams#compute}.
+ * <p>
+ * Tension model note: the force-style fields ({@code c0}, {@code c2}, {@code maxTractiveForce},
+ * {@code maxDraftForce}, {@code maxBuffForce}) are filled from config for the default profile only. The tension
+ * solver reads {@link TensionSettings} (via {@link TrainPhysicsParams#tension()}) and applies this profile's
+ * {@code resistanceMultiplier}, {@code gradeMultiplier} and {@code tractionMultiplier}; raw JSON force fields
+ * are ignored by it.
  */
 public final class TrainPhysicsProfile {
 
@@ -46,10 +52,17 @@ public final class TrainPhysicsProfile {
     // ── Safety ─────────────────────────────────────────────────────────
     private final double globalMaxCapBps;   // absolute ceiling (e.g. 64)
 
+    /** Hard ceiling for any speed cap (the SpeedLimitService failsafe, 64 b/s). */
+    private static final double HARD_CAP_BPS = 64.0;
+
+    private static double clampCap(double v) {
+        return Math.min(v, HARD_CAP_BPS);
+    }
+
     private TrainPhysicsProfile(Builder b) {
         this.id                  = b.id;
-        this.vCapBaseBps         = b.vCapBaseBps;
-        this.vCapPoweredBps      = b.vCapPoweredBps;
+        this.vCapBaseBps         = clampCap(b.vCapBaseBps);
+        this.vCapPoweredBps      = clampCap(b.vCapPoweredBps);
         this.aCapUpBps2          = b.aCapUpBps2;
         this.aCapDownBps2        = b.aCapDownBps2;
         this.jerkCapBps3         = b.jerkCapBps3;
@@ -71,7 +84,7 @@ public final class TrainPhysicsProfile {
         this.dampingC            = b.dampingC;
         this.maxDraftForce       = b.maxDraftForce;
         this.maxBuffForce        = b.maxBuffForce;
-        this.globalMaxCapBps     = b.globalMaxCapBps;
+        this.globalMaxCapBps     = clampCap(b.globalMaxCapBps);
     }
 
     // ── Getters ────────────────────────────────────────────────────────

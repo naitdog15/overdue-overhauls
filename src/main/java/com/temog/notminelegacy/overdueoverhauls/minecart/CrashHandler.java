@@ -2,8 +2,11 @@ package com.temog.notminelegacy.overdueoverhauls.minecart;
 
 import com.mojang.logging.LogUtils;
 import com.temog.notminelegacy.overdueoverhauls.OverdueOverhauls;
+import com.temog.notminelegacy.overdueoverhauls.minecart.events.MinecartCollisionHandler;
 import com.temog.notminelegacy.overdueoverhauls.minecart.network.MinecartNetwork;
+import com.temog.notminelegacy.overdueoverhauls.minecart.physics.MotionGovernorFinalizer;
 import net.minecraft.core.BlockPos;
+import net.minecraft.core.Direction;
 import net.minecraft.core.particles.BlockParticleOption;
 import net.minecraft.core.particles.ParticleTypes;
 import net.minecraft.core.registries.Registries;
@@ -11,6 +14,7 @@ import net.minecraft.nbt.CompoundTag;
 import net.minecraft.resources.ResourceKey;
 import net.minecraft.resources.ResourceLocation;
 import net.minecraft.server.level.ServerLevel;
+import net.minecraft.server.level.ServerPlayer;
 import net.minecraft.sounds.SoundEvents;
 import net.minecraft.sounds.SoundSource;
 import net.minecraft.world.damagesource.DamageSource;
@@ -18,30 +22,40 @@ import net.minecraft.world.damagesource.DamageType;
 import net.minecraft.world.entity.Entity;
 import net.minecraft.world.entity.LivingEntity;
 import net.minecraft.world.entity.vehicle.AbstractMinecart;
-import net.minecraft.world.item.ItemStack;
-import net.minecraft.world.item.Items;
+import net.minecraft.world.level.Level;
 import net.minecraft.world.level.block.BaseRailBlock;
 import net.minecraft.world.level.block.Blocks;
 import net.minecraft.world.level.block.state.BlockState;
 import net.minecraft.world.level.block.state.properties.RailShape;
 import net.minecraft.world.phys.AABB;
 import net.minecraft.world.phys.Vec3;
+import net.minecraftforge.event.TickEvent;
+import net.minecraftforge.event.entity.EntityLeaveLevelEvent;
+import net.minecraftforge.event.server.ServerStoppedEvent;
+import net.minecraftforge.eventbus.api.SubscribeEvent;
+import net.minecraftforge.fml.common.Mod;
 import org.slf4j.Logger;
 
 import java.util.ArrayList;
-import java.util.Collections;
+import java.util.HashMap;
+import java.util.IdentityHashMap;
+import java.util.Iterator;
 import java.util.List;
+import java.util.Map;
+import java.util.Set;
+import java.util.UUID;
+import java.util.Collections;
 
 /**
  * Handles the high-speed crash system:
  * <ol>
- *   <li>Detect sudden velocity drops (ΔV) per tick</li>
- *   <li>Visual shake (via network packet)</li>
- *   <li>Cart durability damage</li>
- *   <li>Passenger eject + fling + damage when above safety speed</li>
- *   <li>Cart breaking when health reaches zero</li>
+ *   <li>Detect sudden velocity drops (ΔV) per tick and shake the cart</li>
+ *   <li>Wall crashes: a swept block probe confirms a real wall, then the
+ *       passenger is ejected + flung and the whole train breaks in a domino</li>
+ *   <li>Cart-cart and heavy-entity impacts reuse the same crash treatment</li>
  * </ol>
  */
+@Mod.EventBusSubscriber(modid = OverdueOverhauls.MODID, bus = Mod.EventBusSubscriber.Bus.FORGE)
 public final class CrashHandler {
 
     private static final Logger LOGGER = LogUtils.getLogger();
@@ -57,21 +71,146 @@ public final class CrashHandler {
      * Build a DamageSource that credits the minecart so death messages read:
      * <ul>
      *   <li>"Player was flung from a Minecart"</li>
-     *   <li>"Player was flung from a Minecart by RiderName" (if another player was piloting)</li>
+     *   <li>"Player was flung from a Minecart by RiderName" (if another rider remains aboard)</li>
      * </ul>
+     *
+     * @param causing another remaining rider, or {@code null}; never the victim
      */
-    private static DamageSource minecartFlingSource(AbstractMinecart cart) {
-        Entity rider = cart.getFirstPassenger();
+    private static DamageSource minecartFlingSource(AbstractMinecart cart, Entity causing) {
         return new DamageSource(
                 cart.level().registryAccess()
                         .registryOrThrow(Registries.DAMAGE_TYPE)
                         .getHolderOrThrow(MINECART_FLING),
                 cart,   // directEntity  — the minecart
-                rider   // causingEntity — player riding (null if empty)
+                causing // causingEntity — another rider, or null
         );
     }
 
     private CrashHandler() {}
+
+    // ─── Transient state ───────────────────────────────────────────────
+
+    /** Last horizontal motion direction (unit vector) per cart, for the wall probe. */
+    private static final Map<UUID, MotionDir> LAST_MOTION_DIR = new HashMap<>();
+
+    /** Mutable horizontal unit direction, updated in place so tracking allocates nothing per tick. */
+    private static final class MotionDir {
+        double x;
+        double z;
+    }
+
+    /** Distance (blocks) the wall probe sweeps the cart box along its last motion direction. */
+    private static final double WALL_PROBE_DISTANCE = 0.2;
+
+    /** A cart of a crashed train waiting for its staggered break. */
+    private record PendingBreak(AbstractMinecart cart, long dueTick, float pitchStep, float speedBps) {}
+
+    /** Staggered domino breaks still to run (server thread only). */
+    private static final List<PendingBreak> PENDING = new ArrayList<>();
+
+    /** Carts queued in {@link #PENDING}; identity-keyed, they no longer crash, move or accelerate. */
+    private static final Set<AbstractMinecart> DOOMED = Collections.newSetFromMap(new IdentityHashMap<>());
+
+    /** Most staggered crash sounds one drained train may play. */
+    private static final int MAX_STAGGER_SOUNDS = 6;
+
+    /** {@code true} while {@code c} is queued for a staggered domino break. */
+    public static boolean isDoomed(AbstractMinecart c) {
+        return !DOOMED.isEmpty() && DOOMED.contains(c);
+    }
+
+    @SubscribeEvent
+    public static void onServerStopped(ServerStoppedEvent event) {
+        LAST_MOTION_DIR.clear();
+        PENDING.clear();
+        DOOMED.clear();
+        TrainCollisionResolver.clearAll();
+        MinecartCollisionHandler.clearTransient();
+    }
+
+    /** Break the queued domino carts whose delay has elapsed. */
+    @SubscribeEvent
+    public static void onServerTick(TickEvent.ServerTickEvent event) {
+        if (event.phase != TickEvent.Phase.END || PENDING.isEmpty()) return;
+
+        List<PendingBreak> due = null;
+        for (Iterator<PendingBreak> it = PENDING.iterator(); it.hasNext(); ) {
+            PendingBreak pb = it.next();
+            AbstractMinecart cart = pb.cart();
+            if (!cart.isAlive() || cart.isRemoved()) {
+                it.remove();
+                DOOMED.remove(cart);
+                continue;
+            }
+            if (cart.level().getGameTime() >= pb.dueTick()) {
+                it.remove();
+                if (due == null) due = new ArrayList<>();
+                due.add(pb);
+            }
+        }
+        if (due == null) return;
+
+        for (PendingBreak pb : due) {
+            AbstractMinecart cart = pb.cart();
+            DOOMED.remove(cart);
+            if (!cart.isAlive() || cart.isRemoved() || !(cart.level() instanceof ServerLevel level)) continue;
+            if (pb.pitchStep() >= 0f) {
+                playCrashSound(level, cart.getX(), cart.getY(), cart.getZ(), pb.speedBps(), 0.35f, pb.pitchStep());
+            }
+            crashBreakCart(cart);
+        }
+    }
+
+    /**
+     * Crash clang scaled by impact speed; above 36 b/s a dull explosion thump rides on top.
+     *
+     * @param volumeScale 1 for a full crash, lower for the follower carts of a domino
+     */
+    private static void playCrashSound(ServerLevel level, double x, double y, double z,
+                                       double speedBps, float volumeScale) {
+        playCrashSound(level, x, y, z, speedBps, volumeScale, 0f);
+    }
+
+    private static void playCrashSound(ServerLevel level, double x, double y, double z,
+                                       double speedBps, float volumeScale, float pitchDrop) {
+        float volume = (float) Math.min(Math.max(0.5 + speedBps / 48.0, 0.5), 1.5) * volumeScale;
+        float pitch = (float) Math.min(Math.max(1.3 - speedBps / 80.0, 0.6), 1.3) - pitchDrop;
+        level.playSound(null, x, y, z, SoundEvents.ANVIL_LAND, SoundSource.NEUTRAL, volume, Math.max(pitch, 0.5f));
+        if (speedBps > 36.0) {
+            level.playSound(null, x, y, z, SoundEvents.GENERIC_EXPLODE, SoundSource.NEUTRAL, 0.3f * volumeScale, 1.6f);
+        }
+    }
+
+    /** Camera-shake every player riding {@code cart}, keyed to the player so it outlives the dismount. */
+    private static void shakePlayerPassengers(AbstractMinecart cart, double impactSpeedBps) {
+        float intensity = Math.min((float) impactSpeedBps / 30f, 1.5f);
+        for (Entity p : cart.getPassengers()) {
+            if (p instanceof ServerPlayer sp) MinecartNetwork.sendShakeToPlayer(sp, intensity);
+        }
+    }
+
+    /** Shake the riders, then eject + fling the first passenger. */
+    private static void ejectWithShake(AbstractMinecart cart, double impactSpeedBps) {
+        shakePlayerPassengers(cart, impactSpeedBps);
+        handlePassengerEject(cart, impactSpeedBps, impactSpeedBps);
+    }
+
+    @SubscribeEvent
+    public static void onEntityLeave(EntityLeaveLevelEvent event) {
+        if (event.getLevel().isClientSide()) return;
+        if (event.getEntity() instanceof AbstractMinecart) {
+            LAST_MOTION_DIR.remove(event.getEntity().getUUID());
+        }
+    }
+
+    /**
+     * {@code true} if this cart has a wall-crash countdown running (a crash is
+     * about to fire).  Used by {@link TrainCollisionResolver} so a cart-cart
+     * crash does not race a pending wall crash in the same train.
+     */
+    public static boolean hasPendingBlockCrash(AbstractMinecart cart) {
+        return cart.getPersistentData().getInt(BLOCK_CRASH_COUNTDOWN) > 0;
+    }
 
     /**
      * Called every server tick for each loaded minecart, AFTER movement.
@@ -85,26 +224,25 @@ public final class CrashHandler {
     public static void tickCrashDetection(AbstractMinecart cart) {
         if (cart.level().isClientSide()) return;
         if (!cart.isAlive()) return; // already destroyed by tickBlockCollisionCrash
+        if (isDoomed(cart)) return;
 
         CompoundTag data = cart.getPersistentData();
         double currentSpeed = TrainManager.getHorizontalSpeed(cart); // blocks/tick
         double prevSpeed = data.getFloat(TrainManager.PREV_SPEED);
 
-        // Store current speed for next tick comparison
+        // Parked cart that was already parked last tick: nothing to store, no speed drop to
+        // detect (this method keeps no countdowns; those live in tickBlockCollisionCrash).
+        if (currentSpeed == 0.0 && prevSpeed == 0.0) return;
+
+        // Store current speed for next tick comparison (also read by the wall crash)
         data.putFloat(TrainManager.PREV_SPEED, (float) currentSpeed);
 
-        // ── Train member guard: only the lead cart triggers crashes ──
-        // Non-lead carts in a train don't independently crash-detect;
-        // their effects come from propagateCrashToTrain() instead.
-        List<AbstractMinecart> train = TrainManager.getTrainCarts(cart);
-        if (train.size() > 1) {
-            AbstractMinecart lead = train.get(0);
-            if (!lead.getUUID().equals(cart.getUUID())) {
-                return; // not the lead cart — skip individual crash detection
-            }
+        // Shake propagation only matters for linked trains.
+        if (!TrainManager.hasFrontLink(cart) && !TrainManager.hasBackLink(cart)) {
+            return;
         }
 
-        // Compute sudden speed drop
+        // Compute sudden speed drop BEFORE the train lookup — most ticks have none.
         double deltaV = prevSpeed - currentSpeed; // positive = deceleration
         double deltaVbps = deltaV * 20.0; // blocks/sec
         double prevSpeedBps = prevSpeed * 20.0;
@@ -113,34 +251,46 @@ public final class CrashHandler {
 
         // Below 20 b/s, carts just "shunt" (stop naturally) — no shake.
         // This is now shake-only; eject + break is in tickBlockCollisionCrash.
-        if (deltaVbps >= threshold && prevSpeedBps >= 20.0) {
-            // Slope glue: if any cart in the train is on or near a slope,
-            // the ΔV is likely from elevation change, not a real crash.
-            if (train.size() > 1 && GravityCoordinator.isTrainOnSlope(train)) {
-                return;
-            }
-            if (GravityCoordinator.isCartOnOrNearSlope(cart)) {
-                return;
-            }
-            onCrash(cart, deltaVbps, prevSpeedBps);
+        if (deltaVbps < threshold || prevSpeedBps < 20.0) {
+            return;
         }
+
+        // ── Train member guard: only the lead cart triggers crashes ──
+        // Non-lead carts in a train don't independently crash-detect;
+        // their effects come from propagateCrashToTrain() instead.
+        List<AbstractMinecart> train = TrainManager.getTrainCarts(cart);
+        if (train.size() > 1) {
+            // Lead = the physically foremost cart; with no cart moving, fall back to list index 0.
+            AbstractMinecart first = train.get(0);
+            AbstractMinecart last = train.get(train.size() - 1);
+            boolean lead = DirectionController.isAtFront(cart, train)
+                    || (cart == first && !DirectionController.isAtFront(last, train));
+            if (!lead) {
+                return; // not the lead cart — skip individual crash detection
+            }
+        }
+
+        // Slope glue: if any cart in the train is on or near a slope,
+        // the ΔV is likely from elevation change, not a real crash.
+        if (train.size() > 1 && GravityCoordinator.isTrainOnSlope(train)) {
+            return;
+        }
+        if (GravityCoordinator.isCartOnOrNearSlope(cart)) {
+            return;
+        }
+        onCrash(cart, deltaVbps, prevSpeedBps);
     }
 
     /**
-     * Main crash handler. Applies shake and passenger consequences.
-     * <p>
-     * Carts are NO LONGER destroyed by crashes - only player pickaxe hits or
-     * creative-mode can break them. Crashes still cause visual shake and
-     * passenger eject/damage above the safety threshold.
+     * Delta-V crash handler: visual shake for the lead cart and, attenuated,
+     * for the carts behind it.  Ejecting and breaking is done by the wall /
+     * cart-cart / entity crash paths, not here.
      *
      * @param cart         the minecart that crashed
      * @param deltaVbps    speed drop in blocks/sec
      * @param prevSpeedBps speed before the crash in blocks/sec
      */
     private static void onCrash(AbstractMinecart cart, double deltaVbps, double prevSpeedBps) {
-        // Visual shake only — passenger eject + cart destruction are handled
-        // exclusively by tickBlockCollisionCrash() when the cart physically
-        // hits a wall block.
         float shakeIntensity = (float) Math.min(deltaVbps / 20.0, 1.5);
         MinecartNetwork.sendShake(cart, shakeIntensity);
 
@@ -163,12 +313,24 @@ public final class CrashHandler {
         // Eject the passenger
         living.stopRiding();
 
+        // Another remaining rider may be credited for the fling; never the victim.
+        Entity causing = null;
+        for (Entity other : cart.getPassengers()) {
+            if (other != living) {
+                causing = other;
+                break;
+            }
+        }
+
         // Fling direction = cart's last movement direction
         Vec3 motion = cart.getDeltaMovement();
         double hSpeed = Math.sqrt(motion.x * motion.x + motion.z * motion.z);
         Vec3 flingDir;
+        MotionDir lastDir = LAST_MOTION_DIR.get(cart.getUUID());
         if (hSpeed > 0.001) {
             flingDir = new Vec3(motion.x / hSpeed, 0, motion.z / hSpeed);
+        } else if (lastDir != null) {
+            flingDir = new Vec3(lastDir.x, 0, lastDir.z);
         } else {
             // Fallback: use the registered travel direction (immune to collision)
             net.minecraft.core.Direction travelDir = DirectionController.getRegisteredDirection(cart);
@@ -191,22 +353,25 @@ public final class CrashHandler {
         // At 36 b/s (flingSpeed ~1.44 bpt) → upwardKick ≈ 0.9 → roughly 5 blocks up.
         double upwardKick = Math.min(flingSpeed * 0.6, 1.2);
 
+        // Apply crash damage via custom damage source so we get proper
+        // death messages: "[Player] was flung from a Minecart".
+        // hurt() FIRST: its knockback would otherwise overwrite the fling arc.
+        double dmgScale = MinecartOverhaulConfig.PASSENGER_DAMAGE_SCALE.get();
+        double maxDmg = MinecartOverhaulConfig.MAX_PASSENGER_DAMAGE.get();
+        // The rider is already unseated, so the vehicle-gated rider multiplier cannot apply: scale here.
+        float damage = (float) (Math.min(deltaVbps * dmgScale, maxDmg)
+                * MinecartOverhaulConfig.RIDER_DAMAGE_MULTIPLIER.get());
+
+        if (damage > 0) {
+            living.hurt(minecartFlingSource(cart, causing), damage);
+        }
+
         living.setDeltaMovement(
                 flingDir.x * flingSpeed,
                 upwardKick,
                 flingDir.z * flingSpeed
         );
         living.hurtMarked = true; // force client sync of the velocity
-
-        // Apply crash damage via custom damage source so we get proper
-        // death messages: "[Player] was flung from a Minecart"
-        double dmgScale = MinecartOverhaulConfig.PASSENGER_DAMAGE_SCALE.get();
-        double maxDmg = MinecartOverhaulConfig.MAX_PASSENGER_DAMAGE.get();
-        float damage = (float) Math.min(deltaVbps * dmgScale, maxDmg);
-
-        if (damage > 0) {
-            living.hurt(minecartFlingSource(cart), damage);
-        }
     }
 
     /**
@@ -214,6 +379,13 @@ public final class CrashHandler {
      */
     public static void breakCart(AbstractMinecart cart) {
         if (!cart.isAlive()) return;
+
+        // Short break effect: item-break snap and a small puff of anvil fragments
+        if (cart.level() instanceof ServerLevel sl) {
+            sl.playSound(null, cart.getX(), cart.getY(), cart.getZ(),
+                    SoundEvents.ITEM_BREAK, SoundSource.BLOCKS, 0.5f, 1.0f);
+            spawnAnvilParticles(cart, 10);
+        }
 
         // Drop chain items if linked
         TrainManager.dropChainsForBrokenCart(cart);
@@ -234,19 +406,14 @@ public final class CrashHandler {
     private static void propagateCrashToTrain(AbstractMinecart crashedCart, double deltaVbps, double prevSpeedBps) {
         List<AbstractMinecart> train = TrainManager.getTrainCarts(crashedCart);
 
-        int crashIndex = -1;
-        for (int i = 0; i < train.size(); i++) {
-            if (train.get(i).getUUID().equals(crashedCart.getUUID())) {
-                crashIndex = i;
-                break;
-            }
-        }
+        int crashIndex = indexOfCart(train, crashedCart);
         if (crashIndex < 0) return;
 
-        // Propagate backward from crash point
-        for (int i = crashIndex + 1; i < train.size(); i++) {
+        // Propagate backward from crash point (away from the lead cart, whichever end it is)
+        int step = crashIndex > 0 && crashIndex == train.size() - 1 ? -1 : 1;
+        for (int i = crashIndex + step; i >= 0 && i < train.size(); i += step) {
             AbstractMinecart behind = train.get(i);
-            int distance = i - crashIndex;
+            int distance = Math.abs(i - crashIndex);
             double attenuation = 1.0 / (1.0 + distance); // 1/2, 1/3, 1/4 ...
             double propagatedDeltaV = deltaVbps * attenuation * 0.5;
 
@@ -258,6 +425,18 @@ public final class CrashHandler {
             float shakeIntensity = (float) Math.min(propagatedDeltaV / 20.0, 1.0);
             MinecartNetwork.sendShake(behind, shakeIntensity);
         }
+    }
+
+    /** Index of {@code cart} in {@code train} by reference (UUID fallback), or -1. */
+    private static int indexOfCart(List<AbstractMinecart> train, AbstractMinecart cart) {
+        for (int i = 0; i < train.size(); i++) {
+            if (train.get(i) == cart) return i;
+        }
+        UUID id = cart.getUUID();
+        for (int i = 0; i < train.size(); i++) {
+            if (train.get(i).getUUID().equals(id)) return i;
+        }
+        return -1;
     }
 
     // ════════════════════════════════════════════════════════════════════
@@ -282,10 +461,29 @@ public final class CrashHandler {
      */
     public static void tickBlockCollisionCrash(AbstractMinecart cart) {
         if (cart.level().isClientSide()) return;
-        if (!cart.isAlive()) return;
+        if (!cart.isAlive()) {
+            LAST_MOTION_DIR.remove(cart.getUUID());
+            return;
+        }
+        if (isDoomed(cart)) return;
+
+        // Track the last horizontal motion direction for the wall probe.  By the time a
+        // wall hit is detected vanilla has already zeroed the velocity, so the direction
+        // must come from earlier ticks.
+        Vec3 mv = cart.getDeltaMovement();
+        double mvH = Math.sqrt(mv.x * mv.x + mv.z * mv.z);
+        if (mvH > 0.01) {
+            UUID id = cart.getUUID();
+            MotionDir dir = LAST_MOTION_DIR.get(id);
+            if (dir == null) {
+                dir = new MotionDir();
+                LAST_MOTION_DIR.put(id, dir);
+            }
+            dir.x = mv.x / mvH;
+            dir.z = mv.z / mvH;
+        }
 
         CompoundTag data = cart.getPersistentData();
-        double threshold = MinecartOverhaulConfig.BLOCK_CRASH_SPEED_THRESHOLD.get();
 
         // ── Pending countdown: tick down and fire when it reaches 0 ──
         int countdown = data.getInt(BLOCK_CRASH_COUNTDOWN);
@@ -315,14 +513,14 @@ public final class CrashHandler {
         // zeroed the velocity from the wall collision.
         double prevSpeedBps = data.getFloat(TrainManager.PREV_SPEED) * 20.0;
 
-        if (prevSpeedBps < threshold) {
+        if (prevSpeedBps < MinecartOverhaulConfig.BLOCK_CRASH_SPEED_THRESHOLD.get()) {
             return;
         }
 
         // Block verification: horizontalCollision can be set by entity
         // collisions too (e.g. large mobs kept solid via canCollideWith).
-        // Only crash if there's an actual solid block adjacent to the cart.
-        if (!hasAdjacentSolidBlock(cart)) {
+        // Only crash if a block (never an entity) is in the way.
+        if (!isWallAhead(cart)) {
             return;
         }
 
@@ -347,8 +545,10 @@ public final class CrashHandler {
         data.putFloat(BLOCK_CRASH_SPEED, (float)(prevSpeedBps / 20.0));
         data.putInt(BLOCK_CRASH_COUNTDOWN, CRASH_DELAY_TICKS);
 
-        LOGGER.info("[OO Crash] Cart {} hit a wall at {} b/s — crash in {} ticks",
-                cart.getId(), String.format("%.1f", prevSpeedBps), CRASH_DELAY_TICKS);
+        if (LOGGER.isDebugEnabled()) {
+            LOGGER.debug("[OO Crash] Cart {} hit a wall at {} b/s — crash in {} ticks",
+                    cart.getId(), String.format("%.1f", prevSpeedBps), CRASH_DELAY_TICKS);
+        }
     }
 
     /**
@@ -357,14 +557,15 @@ public final class CrashHandler {
     private static void executeCrash(AbstractMinecart cart, double prevSpeedBps) {
         if (!cart.isAlive()) return;
 
-        // Crash sound — anvil place (single metallic clang)
-        cart.level().playSound(null, cart.getX(), cart.getY(), cart.getZ(),
-                SoundEvents.ANVIL_PLACE, SoundSource.BLOCKS, 0.6f, 1.5f);
+        // Crash sound scaled by the impact speed
+        if (cart.level() instanceof ServerLevel sl) {
+            playCrashSound(sl, cart.getX(), cart.getY(), cart.getZ(), prevSpeedBps, 1.0f);
+        }
 
         // Eject + fling the passenger BEFORE breaking the cart.
         Entity passenger = cart.getFirstPassenger();
         if (passenger instanceof LivingEntity) {
-            handlePassengerEject(cart, prevSpeedBps, prevSpeedBps);
+            ejectWithShake(cart, prevSpeedBps);
         }
 
         // Get train before breaking anything
@@ -378,63 +579,53 @@ public final class CrashHandler {
     }
 
     /**
-     * Determines if the block the cart collided with is simply a normal
-     * rail elevation (ascending rail going up one block).
-     * <p>
-     * Checks the block ahead at Y and Y+1 for rail blocks.
+     * Crash treatment for a heavy-entity impact (iron golem, ravager, ...) at
+     * or above the large-entity break speed.  At or above the block-crash speed it
+     * is identical to a wall crash, applied immediately with {@code cart} as the
+     * domino origin: anvil sound, particles, passenger eject/fling and the train
+     * domino.  Below that speed only the contact cart is destroyed (sound,
+     * particles, chain drops), so a slow golem cannot wipe out a whole train.
+     *
+     * @param cart     the cart that hit the entity
+     * @param speedBps the cart's speed at impact, blocks/sec
      */
-    private static boolean isNormalRailElevation(AbstractMinecart cart) {
-        Vec3 motion = cart.getDeltaMovement();
-        double hSpeed = Math.sqrt(motion.x * motion.x + motion.z * motion.z);
-
-        // Use travel direction to look ahead
-        Vec3 dir;
-        if (hSpeed > 0.01) {
-            dir = new Vec3(motion.x / hSpeed, 0, motion.z / hSpeed);
-        } else {
-            dir = TrainManager.getCartForwardDir(cart);
-        }
-
-        BlockPos cartPos = cart.blockPosition();
-        // Check the block 1 ahead at same level and 1 above
-        BlockPos ahead     = cartPos.offset((int) Math.round(dir.x), 0, (int) Math.round(dir.z));
-        BlockPos aheadUp   = ahead.above();
-
-        BlockState stateAhead   = cart.level().getBlockState(ahead);
-        BlockState stateAheadUp = cart.level().getBlockState(aheadUp);
-
-        // If the block ahead+up is a rail, this is a normal ascending transition
-        if (stateAheadUp.getBlock() instanceof BaseRailBlock) {
-            return true;
-        }
-
-        // Also check if we're currently on an ascending rail shape
-        BlockState currentRail = cart.level().getBlockState(cartPos);
-        if (currentRail.getBlock() instanceof BaseRailBlock railBlock) {
-            RailShape shape = currentRail.getValue(railBlock.getShapeProperty());
-            if (isAscendingShape(shape)) {
-                // On an ascending rail; if the block at ahead's Y+1 is air or a
-                // rail, this is a slope — not a crash.
-                if (stateAheadUp.isAir() || stateAheadUp.getBlock() instanceof BaseRailBlock) {
-                    return true;
-                }
+    public static void crashFromEntityImpact(AbstractMinecart cart, double speedBps) {
+        if (cart.level().isClientSide()) return;
+        if (isDoomed(cart)) return;
+        if (speedBps < MinecartOverhaulConfig.BLOCK_CRASH_SPEED_THRESHOLD.get()) {
+            // Below wall-crash speed a heavy mob only wrecks the cart it touched:
+            // no passenger fling and no train domino (matches the old breakCart behaviour).
+            if (!cart.isAlive()) return;
+            if (cart.level() instanceof ServerLevel sl) {
+                playCrashSound(sl, cart.getX(), cart.getY(), cart.getZ(), speedBps, 1.0f);
             }
+            shakePlayerPassengers(cart, speedBps);
+            crashBreakCart(cart);
+            return;
         }
-
-        return false;
+        executeCrash(cart, speedBps);
     }
 
-    private static boolean isAscendingShape(RailShape shape) {
-        return shape == RailShape.ASCENDING_NORTH
-            || shape == RailShape.ASCENDING_SOUTH
-            || shape == RailShape.ASCENDING_EAST
-            || shape == RailShape.ASCENDING_WEST;
+    private static final Direction[] HORIZONTALS = {
+            Direction.NORTH, Direction.SOUTH, Direction.EAST, Direction.WEST};
+
+    /** Direction an ascending rail shape rises toward, or {@code null} for any other shape. */
+    private static Direction risingDirection(RailShape shape) {
+        return switch (shape) {
+            case ASCENDING_NORTH -> Direction.NORTH;
+            case ASCENDING_SOUTH -> Direction.SOUTH;
+            case ASCENDING_EAST -> Direction.EAST;
+            case ASCENDING_WEST -> Direction.WEST;
+            default -> null;
+        };
     }
 
     /**
      * Broad, direction-independent check for nearby rail elevation changes.
-     * Returns {@code true} if the cart is on an ascending rail OR any of the
-     * four cardinal neighbours (at Y or Y+1) contains a rail.
+     * Returns {@code true} if the cart is on an ascending rail, or an ascending
+     * rail sits at a cardinal neighbour (Y, Y+1 or Y-1), or one or two blocks
+     * below the cart.  A plain (flat) rail at {@code neighbour.above()} only
+     * counts when the cart's own rail is ascending and rises toward that neighbour.
      * <p>
      * Used by {@link #tickCrashDetection} and
      * {@link TrainManager#onMinecartTick} to suppress false crash triggers
@@ -443,86 +634,63 @@ public final class CrashHandler {
      */
     public static boolean isNearRailElevation(AbstractMinecart cart) {
         BlockPos pos = cart.blockPosition();
-        net.minecraft.world.level.Level level = cart.level();
+        Level level = cart.level();
+        BlockPos.MutableBlockPos m = new BlockPos.MutableBlockPos();
 
         // Currently on an ascending rail?
-        BlockState current = level.getBlockState(pos);
-        if (current.getBlock() instanceof BaseRailBlock rb) {
-            RailShape shape = current.getValue(rb.getShapeProperty());
-            if (isAscendingShape(shape)) return true;
+        if (RailQueries.isAscending(level.getBlockState(pos))) return true;
+
+        // Direction the cart's own (ascending) rail rises toward, if any.
+        Direction rising = null;
+        BlockState own = RailQueries.railState(cart);
+        if (own != null && RailQueries.isAscending(own) && own.getBlock() instanceof BaseRailBlock orb) {
+            rising = risingDirection(own.getValue(orb.getShapeProperty()));
         }
 
-        // Any cardinal neighbour at Y+1 has a rail? (ascending transition ahead)
-        // Also check neighbour at same Y for ascending rails.
-        // Also check neighbour at Y-1 for ascending rails (diagonal: cart
-        // snapped to the top of a slope has the ascending rail at
-        // neighbor.below(), which was previously a blind spot).
-        for (BlockPos neighbor : new BlockPos[]{
-                pos.north(), pos.south(), pos.east(), pos.west()}) {
-            BlockState upState = level.getBlockState(neighbor.above());
-            if (upState.getBlock() instanceof BaseRailBlock) return true;
+        for (Direction d : HORIZONTALS) {
+            // Neighbour at Y+1: only an ascending rail, or any rail when our own
+            // rail rises toward this neighbour (ascending transition ahead).
+            BlockState upState = level.getBlockState(m.set(pos).move(d).move(Direction.UP));
+            if (RailQueries.isAscending(upState)) return true;
+            if (rising == d && upState.getBlock() instanceof BaseRailBlock) return true;
 
-            BlockState atNeighbor = level.getBlockState(neighbor);
-            if (atNeighbor.getBlock() instanceof BaseRailBlock nrb) {
-                RailShape s = atNeighbor.getValue(nrb.getShapeProperty());
-                if (isAscendingShape(s)) return true;
-            }
+            // Neighbour at the same Y.
+            if (RailQueries.isAscending(level.getBlockState(m.set(pos).move(d)))) return true;
 
-            BlockState belowNeighbor = level.getBlockState(neighbor.below());
-            if (belowNeighbor.getBlock() instanceof BaseRailBlock bnrb) {
-                RailShape s = belowNeighbor.getValue(bnrb.getShapeProperty());
-                if (isAscendingShape(s)) return true;
-            }
+            // Neighbour at Y-1 (cart snapped to the top of a slope).
+            if (RailQueries.isAscending(level.getBlockState(m.set(pos).move(d).move(Direction.DOWN)))) return true;
         }
 
-        // Also check one block below — cart may already be at the top
-        // of the ascending rail with blockPosition at Y+1
-        BlockState below = level.getBlockState(pos.below());
-        if (below.getBlock() instanceof BaseRailBlock brb) {
-            RailShape s = below.getValue(brb.getShapeProperty());
-            if (isAscendingShape(s)) return true;
-        }
+        // One block below — cart may already be at the top of the ascending rail
+        // with blockPosition at Y+1.
+        if (RailQueries.isAscending(level.getBlockState(m.set(pos).move(Direction.DOWN)))) return true;
 
-        // Two blocks below — cart at Y+1 on a flat rail, ascending rail
-        // is at Y-1 (support block between them)
-        BlockState below2 = level.getBlockState(pos.below().below());
-        if (below2.getBlock() instanceof BaseRailBlock b2rb) {
-            RailShape s = below2.getValue(b2rb.getShapeProperty());
-            if (isAscendingShape(s)) return true;
-        }
-
-        return false;
+        // Two blocks below — cart at Y+1 on a flat rail, ascending rail is at Y-1.
+        return RailQueries.isAscending(level.getBlockState(m.set(pos).move(Direction.DOWN, 2)));
     }
 
     /**
-     * Returns {@code true} if there is at least one solid, non-rail block
-     * adjacent to the cart at rail height (Y or Y+1).  Used to distinguish
-     * genuine block collisions from entity-only collisions that also set
-     * {@code horizontalCollision}.
+     * Swept wall probe: moves the cart's box a short step along its last
+     * horizontal motion direction and reports whether any <i>block</i>
+     * collision shape is hit.  Entities are ignored, so a player or another
+     * cart standing in a tunnel is not a wall.
      */
-    private static boolean hasAdjacentSolidBlock(AbstractMinecart cart) {
-        BlockPos pos = cart.blockPosition();
-        net.minecraft.world.level.Level level = cart.level();
-
-        for (BlockPos neighbor : new BlockPos[]{
-                pos.north(), pos.south(), pos.east(), pos.west()}) {
-            // Check at rail height
-            BlockState state = level.getBlockState(neighbor);
-            if (isSolidObstruction(state, level, neighbor)) return true;
-
-            // Check one block above (head-height obstructions)
-            BlockPos up = neighbor.above();
-            BlockState stateUp = level.getBlockState(up);
-            if (isSolidObstruction(stateUp, level, up)) return true;
+    private static boolean isWallAhead(AbstractMinecart cart) {
+        MotionDir last = LAST_MOTION_DIR.get(cart.getUUID());
+        double dirX;
+        double dirZ;
+        if (last != null) {
+            dirX = last.x;
+            dirZ = last.z;
+        } else {
+            Vec3 fwd = TrainManager.getCartForwardDir(cart);
+            double len = Math.sqrt(fwd.x * fwd.x + fwd.z * fwd.z);
+            if (len < 0.001) return false;
+            dirX = fwd.x / len;
+            dirZ = fwd.z / len;
         }
-        return false;
-    }
-
-    /** A block counts as a solid obstruction if it has a non-empty collision shape and is not a rail. */
-    private static boolean isSolidObstruction(BlockState state, net.minecraft.world.level.Level level, BlockPos pos) {
-        if (state.isAir()) return false;
-        if (state.getBlock() instanceof BaseRailBlock) return false;
-        return !state.getCollisionShape(level, pos).isEmpty();
+        AABB box = cart.getBoundingBox().move(dirX * WALL_PROBE_DISTANCE, 0, dirZ * WALL_PROBE_DISTANCE);
+        return cart.level().getBlockCollisions(cart, box).iterator().hasNext();
     }
 
     // ════════════════════════════════════════════════════════════════════
@@ -540,27 +708,35 @@ public final class CrashHandler {
      * <p>
      * If either cart is on or near a slope the crash is suppressed — the
      * overlap is likely a benign elevation-transition artifact.
+     * <p>
+     * For a linked pair (same train) the whole train breaks regardless, so the
+     * domino starts at {@code a}; callers pass the cart with the lower train
+     * index (nearer the lead) first.
      *
      * @param a              first cart in the collision
      * @param b              second cart in the collision
      * @param closingSpeedBps relative approach speed in blocks/sec (positive)
      * @param strengthA      collision strength of cart A
      * @param strengthB      collision strength of cart B
+     * @return {@code true} only if a crash was executed
      */
-    public static void onCartCollisionCrash(AbstractMinecart a, AbstractMinecart b,
+    public static boolean onCartCollisionCrash(AbstractMinecart a, AbstractMinecart b,
                                              double closingSpeedBps,
                                              double strengthA, double strengthB) {
-        if (a.level().isClientSide()) return;
-        if (!a.isAlive() || !b.isAlive()) return;
+        if (a.level().isClientSide()) return false;
+        if (!a.isAlive() || !b.isAlive()) return false;
+        if (isDoomed(a) || isDoomed(b)) return false;
 
         // Slope glue: suppress if either cart is near an elevation change
-        if (isNearRailElevation(a) || isNearRailElevation(b)) return;
-        if (GravityCoordinator.isCartOnOrNearSlope(a)) return;
-        if (GravityCoordinator.isCartOnOrNearSlope(b)) return;
+        if (isNearRailElevation(a) || isNearRailElevation(b)) return false;
+        if (GravityCoordinator.isCartOnOrNearSlope(a)) return false;
+        if (GravityCoordinator.isCartOnOrNearSlope(b)) return false;
 
-        LOGGER.info("[OO Crash] Cart {} and cart {} collided at {} b/s (strengths {} vs {})",
-                a.getId(), b.getId(), String.format("%.1f", closingSpeedBps),
-                String.format("%.1f", strengthA), String.format("%.1f", strengthB));
+        if (LOGGER.isDebugEnabled()) {
+            LOGGER.debug("[OO Crash] Cart {} and cart {} collided at {} b/s (strengths {} vs {})",
+                    a.getId(), b.getId(), String.format("%.1f", closingSpeedBps),
+                    String.format("%.1f", strengthA), String.format("%.1f", strengthB));
+        }
 
         double totalStrength = strengthA + strengthB;
         if (totalStrength < 0.01) totalStrength = 1.0;
@@ -570,10 +746,14 @@ public final class CrashHandler {
         double midX = (a.getX() + b.getX()) / 2.0;
         double midY = (a.getY() + b.getY()) / 2.0;
         double midZ = (a.getZ() + b.getZ()) / 2.0;
-        a.level().playSound(null, midX, midY, midZ,
-                SoundEvents.ANVIL_PLACE, SoundSource.BLOCKS, 0.8f, 0.8f);
+        if (a.level() instanceof ServerLevel sl) {
+            playCrashSound(sl, midX, midY, midZ, closingSpeedBps, 1.0f);
+        }
 
-        if (disparity < 0.15) {
+        if (TrainCollisionResolver.areLinked(a, b)) {
+            // Same train: the whole train breaks, domino origin = a (nearer the lead)
+            crashSingleCart(a, closingSpeedBps);
+        } else if (disparity < 0.15) {
             // Similar strength — both carts are destroyed
             crashSingleCart(a, closingSpeedBps);
             crashSingleCart(b, closingSpeedBps);
@@ -593,7 +773,9 @@ public final class CrashHandler {
             Vec3 vel = stronger.getDeltaMovement();
             double slowFactor = Math.max(0.3, 1.0 - disparity);
             stronger.setDeltaMovement(vel.x * slowFactor, vel.y, vel.z * slowFactor);
+            MotionGovernorFinalizer.markHardDecel(stronger);
         }
+        return true;
     }
 
     /**
@@ -603,10 +785,10 @@ public final class CrashHandler {
     private static void crashSingleCart(AbstractMinecart cart, double impactSpeedBps) {
         if (!cart.isAlive()) return;
 
-        // Eject + fling the passenger before breaking
+        // Eject + fling the passenger before breaking (riders get the crash shake first)
         Entity passenger = cart.getFirstPassenger();
         if (passenger instanceof LivingEntity) {
-            handlePassengerEject(cart, impactSpeedBps, impactSpeedBps);
+            ejectWithShake(cart, impactSpeedBps);
         }
 
         // If the cart is part of a train, domino-break the whole train
@@ -620,58 +802,72 @@ public final class CrashHandler {
 
     /**
      * Break a train in dominoes starting from the cart that hit the wall.
-     * Order: the contact cart first, then the carts behind it (away from
-     * the wall), then the carts in front (toward the wall). This gives the
-     * visual effect of the train crumpling from the contact point.
+     * The contact cart breaks immediately.  Every other cart has its riders
+     * ejected now (attenuated by chain distance), is then frozen and marked
+     * doomed, and is queued to break {@code min(2 * distance, 10)} ticks later
+     * (see {@link #onServerTick}), so the train visibly crumples outward from the
+     * contact point: behind it first, then the carts in front of it.
      */
     private static void dominoBreakTrain(AbstractMinecart contactCart, List<AbstractMinecart> train, double prevSpeedBps) {
         // Find index of the contact cart
-        int contactIdx = -1;
-        for (int i = 0; i < train.size(); i++) {
-            if (train.get(i).getUUID().equals(contactCart.getUUID())) {
-                contactIdx = i;
-                break;
-            }
-        }
+        int contactIdx = indexOfCart(train, contactCart);
         if (contactIdx < 0) {
             crashBreakCart(contactCart);
             return;
         }
 
-        // Build domino order: contact first, then expanding outward
-        List<AbstractMinecart> dominoOrder = new ArrayList<>();
-        dominoOrder.add(train.get(contactIdx));
+        // Build domino order (as train indices): contact first, then expanding outward
+        List<Integer> dominoOrder = new ArrayList<>(train.size());
+        dominoOrder.add(contactIdx);
 
         int behind = contactIdx + 1;
         int ahead  = contactIdx - 1;
         while (behind < train.size() || ahead >= 0) {
             if (behind < train.size()) {
-                dominoOrder.add(train.get(behind));
+                dominoOrder.add(behind);
                 behind++;
             }
             if (ahead >= 0) {
-                dominoOrder.add(train.get(ahead));
+                dominoOrder.add(ahead);
                 ahead--;
             }
         }
 
-        // Break each cart with a staggered server-side delay via a scheduled task.
-        // We can't literally delay in the tick, so we break them all immediately
-        // but eject passengers from later carts and play staggered sounds.
-        // The actual visual "domino" comes from the particle spreading outward.
-        for (int i = 0; i < dominoOrder.size(); i++) {
-            AbstractMinecart cart = dominoOrder.get(i);
-            if (!cart.isAlive()) continue;
+        int sounds = 0;
+        for (int idx : dominoOrder) {
+            AbstractMinecart cart = train.get(idx);
+            if (!cart.isAlive() || DOOMED.contains(cart)) continue; // dead, or already queued
 
-            // Eject passengers before breaking (use pre-collision speed
-            // attenuated by distance from the contact point)
+            // Eject passengers first, while the cart still carries its impact direction
+            // (use pre-collision speed attenuated by chain distance from the contact point)
+            int dist = Math.abs(idx - contactIdx);
+            double attenuation = 1.0 / (1.0 + dist); // contact=1.0, neighbours=0.5, ...
             Entity passenger = cart.getFirstPassenger();
             if (passenger instanceof LivingEntity) {
-                double attenuation = 1.0 / (1.0 + i); // contact=1.0, next=0.5, etc.
-                handlePassengerEject(cart, prevSpeedBps * attenuation, prevSpeedBps * attenuation);
+                ejectWithShake(cart, prevSpeedBps * attenuation);
             }
 
-            crashBreakCart(cart);
+            if (idx == contactIdx) {
+                crashBreakCart(cart);
+                continue;
+            }
+
+            // Freeze the cart and queue its break.
+            Vec3 mv = cart.getDeltaMovement();
+            cart.setDeltaMovement(0, mv.y, 0);
+            CompoundTag data = cart.getPersistentData();
+            data.putFloat(TrainManager.CRUISE_SPEED, 0f);
+            data.putBoolean(TrainManager.CRUISE_ACTIVE, false);
+            MotionGovernorFinalizer.markHardDecel(cart);
+
+            // Only the first few queued carts clang; the rest (-1) break silently.
+            float pitchStep = sounds < MAX_STAGGER_SOUNDS ? 0.04f * sounds : -1f;
+            if (pitchStep >= 0f) sounds++;
+
+            DOOMED.add(cart);
+            PENDING.add(new PendingBreak(cart,
+                    cart.level().getGameTime() + Math.min(2L * dist, 10L),
+                    pitchStep, (float) (prevSpeedBps * attenuation)));
         }
     }
 
@@ -683,7 +879,7 @@ public final class CrashHandler {
         if (!cart.isAlive()) return;
 
         // Anvil block-break particles covering the cart's bounding box
-        spawnAnvilParticles(cart);
+        spawnAnvilParticles(cart, 40);
 
         // Drop chain items if linked
         TrainManager.dropChainsForBrokenCart(cart);
@@ -697,7 +893,7 @@ public final class CrashHandler {
      * Uses {@code ParticleTypes.BLOCK} with the anvil block state so the
      * fragments look like shattered metal.
      */
-    private static void spawnAnvilParticles(AbstractMinecart cart) {
+    private static void spawnAnvilParticles(AbstractMinecart cart, int count) {
         if (!(cart.level() instanceof ServerLevel serverLevel)) return;
 
         BlockState anvilState = Blocks.ANVIL.defaultBlockState();
@@ -712,7 +908,7 @@ public final class CrashHandler {
         double zSpread = (box.maxZ - box.minZ) * 0.5;
 
         // Burst of particles filling the bounding box
-        serverLevel.sendParticles(particle, cx, cy, cz, 40,
+        serverLevel.sendParticles(particle, cx, cy, cz, count,
                 xSpread, ySpread, zSpread, 0.05);
     }
 }

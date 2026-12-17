@@ -3,13 +3,16 @@ package com.temog.notminelegacy.overdueoverhauls.minecart;
 import net.minecraft.core.BlockPos;
 import net.minecraft.core.Direction;
 import net.minecraft.nbt.CompoundTag;
+import net.minecraft.network.chat.Component;
 import net.minecraft.world.entity.Entity;
+import net.minecraft.world.entity.player.Player;
 import net.minecraft.world.entity.vehicle.AbstractMinecart;
 import net.minecraft.world.level.block.BaseRailBlock;
 import net.minecraft.world.level.block.state.BlockState;
 import net.minecraft.world.level.block.state.properties.RailShape;
 import net.minecraft.world.phys.AABB;
 import net.minecraft.world.phys.Vec3;
+import net.minecraft.world.phys.shapes.VoxelShape;
 
 import javax.annotation.Nullable;
 import java.util.HashMap;
@@ -86,11 +89,9 @@ public final class DirectionController {
             return Direction.fromYRot(passenger.getYRot());
         }
 
-        // 3. From rail shape
-        BlockPos pos = cart.blockPosition();
-        BlockState state = cart.level().getBlockState(pos);
-        if (state.getBlock() instanceof BaseRailBlock rail) {
-            RailShape shape = state.getValue(rail.getShapeProperty());
+        // 3. From rail shape (rail below first, then the cart's own block)
+        RailShape shape = railShape(railStateOrNull(cart));
+        if (shape != null) {
             return switch (shape) {
                 case NORTH_SOUTH, ASCENDING_NORTH, ASCENDING_SOUTH -> Direction.SOUTH;
                 case EAST_WEST, ASCENDING_EAST, ASCENDING_WEST -> Direction.EAST;
@@ -137,8 +138,7 @@ public final class DirectionController {
      * cruise — backward slide from gravity should not flip the direction.
      */
     public static void updateRegisteredDirection(AbstractMinecart cart) {
-        // Wrench-locked carts keep their direction until destroyed.
-        if (cart instanceof DirectionLockable lockable && lockable.isDirectionLocked()) return;
+        boolean locked = cart instanceof DirectionLockable lockable && lockable.isDirectionLocked();
 
         Vec3 motion = cart.getDeltaMovement();
         double hSpeed = Math.sqrt(motion.x * motion.x + motion.z * motion.z);
@@ -157,6 +157,9 @@ public final class DirectionController {
                 }
             }
             Direction dir = Direction.getNearest(motion.x, 0, motion.z);
+            // Wrench-locked carts follow curves but never reverse: a change to
+            // exactly the opposite of the registered direction is refused.
+            if (locked && dir == getRegisteredDirection(cart).getOpposite()) return;
             cart.getPersistentData().putInt(TRAVEL_DIR, dir.get2DDataValue());
         }
     }
@@ -165,25 +168,8 @@ public final class DirectionController {
      * Returns {@code true} if the cart is currently on an ascending rail shape.
      */
     public static boolean isOnAscendingRail(AbstractMinecart cart) {
-        BlockPos pos = cart.blockPosition();
-        BlockState state = cart.level().getBlockState(pos);
-        BaseRailBlock rail;
-        if (state.getBlock() instanceof BaseRailBlock r) {
-            rail = r;
-        } else {
-            // Check one block below (cart may be at the top of the slope)
-            state = cart.level().getBlockState(pos.below());
-            if (state.getBlock() instanceof BaseRailBlock r2) {
-                rail = r2;
-            } else {
-                return false;
-            }
-        }
-        RailShape shape = state.getValue(rail.getShapeProperty());
-        return shape == RailShape.ASCENDING_NORTH
-            || shape == RailShape.ASCENDING_SOUTH
-            || shape == RailShape.ASCENDING_EAST
-            || shape == RailShape.ASCENDING_WEST;
+        RailShape shape = railShape(railStateOrNull(cart));
+        return shape != null && shape.isAscending();
     }
 
     // ════════════════════════════════════════════════════════════════════
@@ -245,26 +231,51 @@ public final class DirectionController {
      *         is permitted
      */
     public static boolean canDrive(AbstractMinecart cart) {
+        return canDrive(cart, false);
+    }
+
+    /**
+     * @param knownElectedController true when the caller already proved {@code cart} is the elected
+     *        controller of its train this tick (or is solo), so the conflicting-controller
+     *        re-election (which returns false for the elected cart) is skipped
+     */
+    public static boolean canDrive(AbstractMinecart cart, boolean knownElectedController) {
+        // Fetch the rail once and hand it to the helpers.
+        BlockState rail = railStateOrNull(cart);
+
         // 1. Must be on a rail
-        if (!isOnRail(cart)) return false;
+        if (rail == null) return false;
+        Direction.Axis railAxis = axisOf(rail);
 
         // 2. Player must face parallel to the rail axis
-        if (!isPlayerFacingParallelToRail(cart)) return false;
+        if (!isPlayerFacingParallelToRail(cart, railAxis)) {
+            notifyDriver(cart, MSG_FACE_TRACK);
+            return false;
+        }
 
         // 3. For trains: no conflicting controller
-        boolean inTrain = TrainManager.getFrontLink(cart) != null
-                || TrainManager.getBackLink(cart) != null;
-        if (inTrain && hasConflictingController(cart)) return false;
+        boolean inTrain = TrainManager.hasFrontLink(cart)
+                || TrainManager.hasBackLink(cart);
+        if (inTrain && !knownElectedController && hasConflictingController(cart)) {
+            notifyDriver(cart, MSG_OTHER_DRIVER);
+            return false;
+        }
 
         // 4. Check the forward direction for obstructions
-        Direction targetDir = getTargetDirection(cart);
+        Direction targetDir = getTargetDirection(cart, railAxis);
         if (targetDir == null) return true; // can't determine, allow
 
         // 5. No uncoupled cart in direct path
-        if (hasUncoupledCartInPath(cart, targetDir)) return false;
+        if (hasUncoupledCartInPath(cart, targetDir)) {
+            notifyDriver(cart, MSG_CART_AHEAD);
+            return false;
+        }
 
         // 6. No solid block obstructing the next block in trajectory
-        if (isPathBlocked(cart, targetDir)) return false;
+        if (isPathBlocked(cart, targetDir)) {
+            notifyDriver(cart, MSG_TRACK_BLOCKED);
+            return false;
+        }
 
         return true;
     }
@@ -288,30 +299,48 @@ public final class DirectionController {
      * <em>opposite</em> direction and only works when fully stationary.
      */
     public static boolean canReverse(AbstractMinecart cart) {
-        if (!isOnRail(cart)) return false;
-        if (!isPlayerFacingParallelToRail(cart)) return false;
+        BlockState rail = railStateOrNull(cart);
+        if (rail == null) return false;
+        Direction.Axis railAxis = axisOf(rail);
+
+        if (getReverseMaxBps(cart) <= 0.001) {
+            notifyDriver(cart, MSG_TOO_HEAVY_REVERSE);
+            return false;
+        }
+        if (!isPlayerFacingParallelToRail(cart, railAxis)) {
+            notifyDriver(cart, MSG_FACE_TRACK);
+            return false;
+        }
 
         // Must be fully stopped
         if (!canChangeDirection(cart)) return false;
 
         // Check the REVERSE direction for obstruction
-        Direction targetDir = getTargetDirection(cart);
+        Direction targetDir = getTargetDirection(cart, railAxis);
         if (targetDir == null) return true;
         Direction reverseDir = targetDir.getOpposite();
 
-        if (hasUncoupledCartInPath(cart, reverseDir)) return false;
-        if (isPathBlocked(cart, reverseDir)) return false;
+        if (hasUncoupledCartInPath(cart, reverseDir)) {
+            notifyDriver(cart, MSG_CART_AHEAD);
+            return false;
+        }
+        if (isPathBlocked(cart, reverseDir)) {
+            notifyDriver(cart, MSG_TRACK_BLOCKED);
+            return false;
+        }
 
         return true;
     }
 
     // ── Sub-checks ─────────────────────────────────────────────────────
 
-    /** Check whether the cart's block position has a rail underneath. */
+    /**
+     * Whether a rail exists at the cart's resolved rail position (rail
+     * below the cart first, then the cart's own block). Strict: this is
+     * deliberately not merged with {@code TrainManager.isOnRail}.
+     */
     public static boolean isOnRail(AbstractMinecart cart) {
-        BlockPos pos = cart.blockPosition();
-        BlockState state = cart.level().getBlockState(pos);
-        return state.getBlock() instanceof BaseRailBlock;
+        return railStateOrNull(cart) != null;
     }
 
     /**
@@ -320,11 +349,28 @@ public final class DirectionController {
      */
     @Nullable
     public static Direction.Axis getRailAxis(AbstractMinecart cart) {
-        BlockPos pos = cart.blockPosition();
-        BlockState state = cart.level().getBlockState(pos);
-        if (!(state.getBlock() instanceof BaseRailBlock rail)) return null;
+        return axisOf(railStateOrNull(cart));
+    }
 
-        RailShape shape = state.getValue(rail.getShapeProperty());
+    /** Rail block state at the cart's resolved rail position, or null when not on a rail. */
+    @Nullable
+    private static BlockState railStateOrNull(AbstractMinecart cart) {
+        BlockState state = RailQueries.railState(cart);
+        return state != null && state.getBlock() instanceof BaseRailBlock ? state : null;
+    }
+
+    /** Shape of the given rail state, or null for a null / non-rail state. */
+    @Nullable
+    private static RailShape railShape(@Nullable BlockState state) {
+        if (state == null || !(state.getBlock() instanceof BaseRailBlock rail)) return null;
+        return state.getValue(rail.getShapeProperty());
+    }
+
+    /** Axis of the given rail state; null when not a rail or a curve (both axes valid). */
+    @Nullable
+    private static Direction.Axis axisOf(@Nullable BlockState state) {
+        RailShape shape = railShape(state);
+        if (shape == null) return null;
         return switch (shape) {
             case NORTH_SOUTH, ASCENDING_NORTH, ASCENDING_SOUTH -> Direction.Axis.Z;
             case EAST_WEST, ASCENDING_EAST, ASCENDING_WEST -> Direction.Axis.X;
@@ -338,10 +384,14 @@ public final class DirectionController {
      * On curves, any horizontal direction is accepted.
      */
     public static boolean isPlayerFacingParallelToRail(AbstractMinecart cart) {
+        return isPlayerFacingParallelToRail(cart, getRailAxis(cart));
+    }
+
+    private static boolean isPlayerFacingParallelToRail(AbstractMinecart cart,
+                                                        @Nullable Direction.Axis railAxis) {
         Entity passenger = cart.getFirstPassenger();
         if (passenger == null) return false;
 
-        Direction.Axis railAxis = getRailAxis(cart);
         if (railAxis == null) return true; // on a curve — accept any
 
         Direction lookDir = Direction.fromYRot(passenger.getYRot());
@@ -354,11 +404,16 @@ public final class DirectionController {
      */
     @Nullable
     public static Direction getTargetDirection(AbstractMinecart cart) {
+        return getTargetDirection(cart, getRailAxis(cart));
+    }
+
+    @Nullable
+    private static Direction getTargetDirection(AbstractMinecart cart,
+                                                @Nullable Direction.Axis railAxis) {
         Entity passenger = cart.getFirstPassenger();
         if (passenger == null) return getRegisteredDirection(cart);
 
         Direction lookDir = Direction.fromYRot(passenger.getYRot());
-        Direction.Axis railAxis = getRailAxis(cart);
         if (railAxis != null && lookDir.getAxis() != railAxis) {
             // Player not facing along rail — use registered direction
             return getRegisteredDirection(cart);
@@ -369,6 +424,7 @@ public final class DirectionController {
     /**
      * For trains: check whether another rider on the opposite end of
      * the train is providing acceleration input simultaneously.
+     * Returns {@code false} when this cart is the elected controller.
      */
     public static boolean hasConflictingController(AbstractMinecart cart) {
         List<AbstractMinecart> train = TrainManager.getTrainCarts(cart);
@@ -380,8 +436,12 @@ public final class DirectionController {
 
         if (!myInput) return false; // I'm not even trying to drive
 
+        // The elected controller never conflicts with itself, so two riders
+        // can no longer deadlock each other.
+        if (TrainManager.findController(cart) == cart) return false;
+
         for (AbstractMinecart other : train) {
-            if (other.getUUID().equals(cart.getUUID())) continue;
+            if (other == cart) continue;
             CompoundTag otherData = other.getPersistentData();
             boolean otherInput = otherData.getBoolean(TrainManager.IS_ACCEL)
                     || otherData.getBoolean(TrainManager.IS_BACKWARD);
@@ -392,26 +452,38 @@ public final class DirectionController {
         return false;
     }
 
+    /** Non-capturing predicate for the uncoupled-cart scan. */
+    private static boolean isAliveCart(AbstractMinecart other) {
+        return other.isAlive();
+    }
+
     /**
-     * Check for any uncoupled minecart sitting in the direct path
-     * (the adjacent block in the given direction).
-     * An "uncoupled" cart is one that is not a member of the same train.
+     * Check for any uncoupled minecart in the cart's path: the box from the
+     * cart's leading face extending 1.0 block in {@code dir}, including the
+     * cart's own block. The cart itself and every cart in its own train are
+     * ignored; any other minecart in the box counts as an uncoupled blocker.
      */
     public static boolean hasUncoupledCartInPath(AbstractMinecart cart, Direction dir) {
-        BlockPos ahead = cart.blockPosition().relative(dir);
-        AABB scanBox = new AABB(ahead).inflate(0.1);
+        AABB scanBox = cart.getBoundingBox().expandTowards(dir.getStepX(), 0.0, dir.getStepZ());
         List<AbstractMinecart> nearby = cart.level().getEntitiesOfClass(
-                AbstractMinecart.class, scanBox,
-                other -> other != cart && other.isAlive());
+                AbstractMinecart.class, scanBox, DirectionController::isAliveCart);
 
         if (nearby.isEmpty()) return false;
 
         // Use the per-tick cached train list so indirect train members (e.g. cart C in
-        // A→B→C when both B and C are at the adjacent block) are correctly recognised
+        // A→B→C when both B and C are in the scan box) are correctly recognised
         // as linked rather than being falsely flagged as uncoupled blockers.
         List<AbstractMinecart> train = TrainManager.getTrainCarts(cart);
         for (AbstractMinecart other : nearby) {
-            if (!train.contains(other)) return true;
+            if (other == cart) continue;
+            if (!containsRef(train, other)) return true;
+        }
+        return false;
+    }
+
+    private static boolean containsRef(List<AbstractMinecart> list, AbstractMinecart cart) {
+        for (int i = 0, n = list.size(); i < n; i++) {
+            if (list.get(i) == cart) return true;
         }
         return false;
     }
@@ -419,18 +491,24 @@ public final class DirectionController {
     /**
      * Check whether there is a solid non-rail block at the next block
      * position in the given direction that would obstruct the cart.
-     * Only the forward direction is checked; the opposite is fine.
+     * A block is blocking when it is not a rail and its collision shape is
+     * non-empty with a max Y of at least 0.5 (same rule as the train
+     * collision resolver). The check is made for whichever direction is
+     * passed in, so it works for both forward and reverse trajectories.
      */
     public static boolean isPathBlocked(AbstractMinecart cart, Direction dir) {
-        BlockPos ahead = cart.blockPosition().relative(dir);
+        BlockPos base = RailQueries.railPos(cart);
+        if (base == null) base = cart.blockPosition();
+        BlockPos ahead = base.relative(dir);
         BlockState stateAhead = cart.level().getBlockState(ahead);
 
         // If it's a rail, the path is clear
         if (stateAhead.getBlock() instanceof BaseRailBlock) return false;
 
-        // If it's air or non-solid, path is clear
+        // Air, carpets and other short / empty collision shapes do not block
         if (stateAhead.isAir()) return false;
-        if (!stateAhead.isSolidRender(cart.level(), ahead)) return false;
+        VoxelShape shape = stateAhead.getCollisionShape(cart.level(), ahead);
+        if (shape.isEmpty() || shape.max(Direction.Axis.Y) < 0.5) return false;
 
         // Also check one block up (ascending rails put the cart higher)
         BlockPos aheadUp = ahead.above();
@@ -440,15 +518,73 @@ public final class DirectionController {
         return true; // solid block with no rail — blocked
     }
 
+    // ── Driver feedback (throttled actionbar) ──────────────────────────
+
+    private static final String MSG_FACE_TRACK = "message.overdueoverhauls.minecart.face_track";
+    private static final String MSG_TRACK_BLOCKED = "message.overdueoverhauls.minecart.track_blocked";
+    private static final String MSG_CART_AHEAD = "message.overdueoverhauls.minecart.cart_ahead";
+    private static final String MSG_OTHER_DRIVER = "message.overdueoverhauls.minecart.other_driver";
+    private static final String MSG_TOO_HEAVY_REVERSE = "message.overdueoverhauls.minecart.too_heavy_reverse";
+
+    /** Minimum ticks between two driver messages to the same player. */
+    private static final long NOTIFY_INTERVAL_TICKS = 20L;
+
+    /** Player UUID → game tick of the last driver message. Cleared by {@link #resetAll()}. */
+    private static final Map<UUID, Long> LAST_NOTIFY = new HashMap<>();
+
+    /**
+     * Send an actionbar hint to the rider explaining why the drive input was
+     * refused, at most once per {@link #NOTIFY_INTERVAL_TICKS} per player.
+     * Only fires while the rider is actually pressing forward / backward.
+     */
+    private static void notifyDriver(AbstractMinecart cart, String key) {
+        if (cart.level().isClientSide()) return;
+        if (!(cart.getFirstPassenger() instanceof Player player)) return;
+
+        CompoundTag data = cart.getPersistentData();
+        if (!data.getBoolean(TrainManager.IS_ACCEL) && !data.getBoolean(TrainManager.IS_BACKWARD)) return;
+
+        long now = cart.level().getGameTime();
+        Long last = LAST_NOTIFY.get(player.getUUID());
+        if (last != null && now >= last && now - last < NOTIFY_INTERVAL_TICKS) return;
+        LAST_NOTIFY.put(player.getUUID(), now);
+        player.displayClientMessage(Component.translatable(key), true);
+    }
+
+    /** Forget a player's driver-message throttle (logout). */
+    public static void forgetPlayer(UUID playerId) {
+        LAST_NOTIFY.remove(playerId);
+    }
+
+    /** Clear all static caches (front cache, notifier throttle). Call on server stop. */
+    public static void resetAll() {
+        FRONT_CACHE.clear();
+        frontCacheTick = Long.MIN_VALUE;
+        LAST_NOTIFY.clear();
+    }
+
     // ════════════════════════════════════════════════════════════════════
     //  Train position penalties and front-cart detection
     // ════════════════════════════════════════════════════════════════════
 
-    // Per-tick cache: maps each cart UUID → whether it is the front cart of its train.
+    // Per-tick cache: maps each cart UUID → the train entry it was computed for.
     // isAtFront() is called 4-5× per active train per tick from TrainManager, so this
     // eliminates the repeated O(n) travel-direction scan and Vec3 allocation.
-    private static final Map<UUID, Boolean> FRONT_CACHE = new HashMap<>();
+    // An entry is only valid for the same List instance getTrainCarts returned
+    // when it was computed (a different instance means a structural change).
+    private static final Map<UUID, FrontEntry> FRONT_CACHE = new HashMap<>();
     private static long frontCacheTick = Long.MIN_VALUE;
+
+    /** One train's front-cart result; {@code front} is null when no cart is moving. */
+    private static final class FrontEntry {
+        final List<AbstractMinecart> train;
+        @Nullable final AbstractMinecart front;
+
+        FrontEntry(List<AbstractMinecart> train, @Nullable AbstractMinecart front) {
+            this.train = train;
+            this.front = front;
+        }
+    }
 
     /** Generic speed multiplier when the controller is NOT at the front
      *  of the train (pushing from behind via chain tension).  Applied to
@@ -458,11 +594,6 @@ public final class DirectionController {
     /** BF carts are built to PULL — when not at the front they are
      *  pushing, which causes extra strain and a harsher penalty. */
     public static final double BF_PUSH_PENALTY = 0.50;
-
-    /** Furnace carts are built to PUSH — when at the front (pulling)
-     *  they lose efficiency.  Applied when the furnace cart controller
-     *  is the leading cart. */
-    public static final double FURNACE_PULL_PENALTY = 0.60;
 
     /**
      * Returns {@code true} if the given cart is the <em>front</em> —
@@ -479,7 +610,8 @@ public final class DirectionController {
      */
     public static boolean isAtFront(AbstractMinecart cart,
                                     List<AbstractMinecart> train) {
-        if (train.size() <= 1) return false;
+        int n = train.size();
+        if (n <= 1) return false;
 
         long gameTick = cart.level().getGameTime();
         if (gameTick != frontCacheTick) {
@@ -487,16 +619,15 @@ public final class DirectionController {
             frontCacheTick = gameTick;
         }
 
-        UUID cartId = cart.getUUID();
-        Boolean cached = FRONT_CACHE.get(cartId);
-        if (cached != null) return cached;
+        FrontEntry cached = FRONT_CACHE.get(cart.getUUID());
+        if (cached != null && cached.train == train) return cached.front == cart;
 
         // Find a moving cart to establish the travel direction (as plain doubles
         // to avoid Vec3 allocation).
         double travelDirX = 0, travelDirZ = 0;
         boolean moving = false;
-        for (AbstractMinecart c : train) {
-            Vec3 m = c.getDeltaMovement();
+        for (int i = 0; i < n; i++) {
+            Vec3 m = train.get(i).getDeltaMovement();
             double s = Math.sqrt(m.x * m.x + m.z * m.z);
             if (s > 0.005) {
                 travelDirX = m.x / s;
@@ -505,30 +636,22 @@ public final class DirectionController {
                 break;
             }
         }
-        if (!moving) {
-            // Stationary train — populate cache and return false for all carts
-            for (AbstractMinecart c : train) FRONT_CACHE.put(c.getUUID(), false);
-            return false;
-        }
 
-        // The cart with the largest projection on the travel axis is the front.
-        AbstractMinecart front = train.get(0);
-        double maxProj = front.getX() * travelDirX + front.getZ() * travelDirZ;
-        for (int i = 1; i < train.size(); i++) {
-            AbstractMinecart c = train.get(i);
-            double proj = c.getX() * travelDirX + c.getZ() * travelDirZ;
-            if (proj > maxProj) {
-                maxProj = proj;
-                front = c;
-            }
+        // Deliberate: with no moving cart nobody is "the front".
+        AbstractMinecart front = null;
+        if (moving) {
+            // Only the two endpoints can be the front; the larger projection wins.
+            AbstractMinecart first = train.get(0);
+            AbstractMinecart last = train.get(n - 1);
+            double firstProj = first.getX() * travelDirX + first.getZ() * travelDirZ;
+            double lastProj = last.getX() * travelDirX + last.getZ() * travelDirZ;
+            front = lastProj > firstProj ? last : first;
         }
 
         // Populate the cache for every cart in the train in one pass
-        UUID frontId = front.getUUID();
-        for (AbstractMinecart c : train) {
-            FRONT_CACHE.put(c.getUUID(), c.getUUID().equals(frontId));
-        }
-        return cartId.equals(frontId);
+        FrontEntry entry = new FrontEntry(train, front);
+        for (int i = 0; i < n; i++) FRONT_CACHE.put(train.get(i).getUUID(), entry);
+        return front == cart;
     }
 
     // ════════════════════════════════════════════════════════════════════
@@ -551,11 +674,8 @@ public final class DirectionController {
      * @return the current slope state
      */
     public static Slope getSlope(AbstractMinecart cart) {
-        BlockPos pos = cart.blockPosition();
-        BlockState state = cart.level().getBlockState(pos);
-        if (!(state.getBlock() instanceof BaseRailBlock rail)) return Slope.FLAT;
-
-        RailShape shape = state.getValue(rail.getShapeProperty());
+        RailShape shape = railShape(railStateOrNull(cart));
+        if (shape == null || !shape.isAscending()) return Slope.FLAT;
 
         // Only ascending shapes have a slope
         Vec3 motion = cart.getDeltaMovement();
@@ -603,11 +723,9 @@ public final class DirectionController {
      * Returns a multiplier from 0.0 (perpendicular) to 1.0 (aligned).
      */
     public static double getPoweredRailAlignment(AbstractMinecart cart) {
-        BlockPos pos = cart.blockPosition();
-        BlockState state = cart.level().getBlockState(pos);
-        if (!(state.getBlock() instanceof BaseRailBlock rail)) return 1.0;
+        RailShape shape = railShape(railStateOrNull(cart));
+        if (shape == null) return 1.0;
 
-        RailShape shape = state.getValue(rail.getShapeProperty());
         Vec3 motion = cart.getDeltaMovement();
 
         // Rail axis unit vector
@@ -656,14 +774,19 @@ public final class DirectionController {
         Entity passenger = cart.getFirstPassenger();
         if (passenger == null) return null;
 
+        // A wrench-locked engine always starts in its registered direction;
+        // the look direction must not overwrite the lock.
+        if (cart instanceof DirectionLockable lockable && lockable.isDirectionLocked()) {
+            Direction locked = getRegisteredDirection(cart);
+            return new Vec3(locked.getStepX(), 0, locked.getStepZ());
+        }
+
         // Use vanilla Direction.fromYRot to get the cardinal the player faces
         Direction lookDir = Direction.fromYRot(passenger.getYRot());
 
-        // Snap to rail axis if on a rail
-        BlockPos pos = cart.blockPosition();
-        BlockState state = cart.level().getBlockState(pos);
-        if (state.getBlock() instanceof BaseRailBlock rail) {
-            RailShape shape = state.getValue(rail.getShapeProperty());
+        // Snap to rail axis if on a rail (rail below first, then own block)
+        RailShape shape = railShape(railStateOrNull(cart));
+        if (shape != null) {
             switch (shape) {
                 case NORTH_SOUTH:
                 case ASCENDING_NORTH:
@@ -706,8 +829,6 @@ public final class DirectionController {
      * <ul>
      *   <li><b>BF cart pushing</b> (caboose) — heavier penalty; BF carts
      *       are built to pull, not push.</li>
-     *   <li><b>Furnace cart pulling</b> (front) — penalty; furnace carts
-     *       excel at pushing, pulling is their weakness.</li>
      *   <li><b>Other carts pushing</b> — generic caboose penalty.</li>
      * </ul>
      *
@@ -717,16 +838,15 @@ public final class DirectionController {
      */
     public static double getCruiseMultiplier(AbstractMinecart controller,
                                              List<AbstractMinecart> train) {
+        // Tension model: the solve replaces the push/caboose penalties for linked trains (R4).
+        if (train.size() > 1 && com.temog.notminelegacy.overdueoverhauls.minecart.physics.TrainPhysicsRegistry.tensionEnabled()) {
+            return 1.0;
+        }
         boolean atFront = isAtFront(controller, train);
 
         if (controller instanceof com.temog.notminelegacy.overdueoverhauls.minecart.entity.BlastFurnaceMinecartEntity) {
             // BF carts: excel at pulling (front), penalized when pushing (not front)
             return atFront ? 1.0 : BF_PUSH_PENALTY;
-        }
-
-        if (controller instanceof com.temog.notminelegacy.overdueoverhauls.minecart.entity.OOFurnaceMinecart) {
-            // Furnace carts: excel at pushing (not front), penalized when pulling (front)
-            return atFront ? FURNACE_PULL_PENALTY : 1.0;
         }
 
         // Generic carts (player-driven): full power at front, penalty elsewhere

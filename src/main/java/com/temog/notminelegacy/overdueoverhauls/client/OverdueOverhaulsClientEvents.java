@@ -3,6 +3,9 @@ package com.temog.notminelegacy.overdueoverhauls.client;
 import com.temog.notminelegacy.overdueoverhauls.OverdueOverhauls;
 import com.temog.notminelegacy.overdueoverhauls.client.layer.ChestedHorseContainerOverlayLayer;
 import com.temog.notminelegacy.overdueoverhauls.client.layer.HorseArmorGlintLayer;
+import com.temog.notminelegacy.overdueoverhauls.minecart.client.OOFurnaceScreen;
+import com.temog.notminelegacy.overdueoverhauls.registry.OOMenus;
+import net.minecraft.client.gui.screens.MenuScreens;
 import net.minecraft.client.model.HorseModel;
 import net.minecraft.client.renderer.entity.EntityRenderer;
 import net.minecraft.client.renderer.entity.LivingEntityRenderer;
@@ -12,6 +15,7 @@ import net.minecraftforge.api.distmarker.Dist;
 import net.minecraftforge.client.event.EntityRenderersEvent;
 import net.minecraftforge.eventbus.api.SubscribeEvent;
 import net.minecraftforge.fml.common.Mod;
+import net.minecraftforge.fml.event.lifecycle.FMLClientSetupEvent;
 
 /**
  * Client-side render layer registration for OverdueOverhauls' own donkey/mule
@@ -24,6 +28,11 @@ import net.minecraftforge.fml.common.Mod;
 public final class OverdueOverhaulsClientEvents {
 
     private OverdueOverhaulsClientEvents() {}
+
+    @SubscribeEvent
+    public static void onClientSetup(FMLClientSetupEvent event) {
+        event.enqueueWork(() -> MenuScreens.register(OOMenus.FURNACE_MINECART_MENU.get(), OOFurnaceScreen::new));
+    }
 
     @SubscribeEvent
     public static void onAddLayers(EntityRenderersEvent.AddLayers event) {
