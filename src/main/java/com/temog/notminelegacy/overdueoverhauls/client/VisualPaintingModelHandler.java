@@ -13,6 +13,7 @@ import net.minecraft.world.item.Items;
 
 import net.minecraftforge.api.distmarker.Dist;
 import net.minecraftforge.client.event.ModelEvent;
+import net.minecraftforge.client.event.RegisterClientReloadListenersEvent;
 import net.minecraftforge.eventbus.api.SubscribeEvent;
 import net.minecraftforge.fml.common.Mod;
 import net.minecraftforge.registries.ForgeRegistries;
@@ -33,6 +34,12 @@ public final class VisualPaintingModelHandler {
     private static final Logger LOGGER = LogUtils.getLogger();
 
     private VisualPaintingModelHandler() {}
+
+    /** Fires before the first resource load, which is when atlas source types are looked up. */
+    @SubscribeEvent
+    public static void onRegisterReloadListeners(RegisterClientReloadListenersEvent event) {
+        PaintingIconSpriteSource.register();
+    }
 
     @SubscribeEvent
     public static void onModifyBakingResult(ModelEvent.ModifyBakingResult event) {

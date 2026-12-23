@@ -44,9 +44,8 @@ import com.temog.notminelegacy.overdueoverhauls.client.TrimmedArmorBakedModel;
  * (e.g. "minecraft:kebab", "easel_does_it:culture") gets its own unique item
  * appearance.
  * <p>
- * Vanilla painting textures are at {@code overdueoverhauls:item/paintings/<path>}
- * (e.g. {@code item/paintings/kebab}). Modded painting textures live in subfolders
- * named after the mod (e.g. {@code item/paintings/easeldoesit/culture}).
+ * Icons are made by {@link PaintingIconSpriteSource} from the placed painting's own texture.
+ * A variant without a texture keeps the plain painting item.
  * <p>
  * This mirrors the approach used by {@link TrimmedArmorBakedModel} — wrap at
  * {@code ModelEvent.ModifyBakingResult}, resolve dynamically via
@@ -55,13 +54,6 @@ import com.temog.notminelegacy.overdueoverhauls.client.TrimmedArmorBakedModel;
 public class VisualPaintingBakedModel implements BakedModel {
 
     private static final Logger LOGGER = LogUtils.getLogger();
-
-    /**
-     * Maps mod namespaces to the folder names used under {@code item/paintings/}.
-     * Mods whose namespace matches the folder name (after stripping underscores)
-     * don't need an entry here — only mismatches require an explicit alias.
-     */
-        private static final Map<String, String> NAMESPACE_FOLDER_ALIASES = Map.of();
 
     private final BakedModel base;
     private final ItemOverrides overrides;
@@ -74,44 +66,6 @@ public class VisualPaintingBakedModel implements BakedModel {
     public VisualPaintingBakedModel(BakedModel base) {
         this.base = base;
         this.overrides = new PaintingVariantOverrides();
-    }
-
-    // ---------- Namespace → folder resolution ----------
-
-    /**
-     * Converts a full variant string like {@code "easel_does_it:culture"} into
-     * a list of candidate sprite paths to try, in priority order.
-     * <p>
-     * For {@code minecraft} namespace, returns just the path (e.g. {@code "kebab"}).
-     * For modded namespaces, tries: explicit alias folder, underscores-stripped
-     * folder, then raw namespace folder.
-     */
-    private static List<String> getCandidatePaths(String namespace, String path) {
-        if ("minecraft".equals(namespace)) {
-            return List.of(path);
-        }
-
-        java.util.ArrayList<String> candidates = new java.util.ArrayList<>(3);
-        java.util.HashSet<String> seen = new java.util.HashSet<>(3);
-
-        // 1. Explicit alias (e.g. alexsmobs → alexmobs)
-        String alias = NAMESPACE_FOLDER_ALIASES.get(namespace);
-        if (alias != null && seen.add(alias)) {
-            candidates.add(alias + "/" + path);
-        }
-
-        // 2. Underscores stripped (e.g. easel_does_it → easeldoesit)
-        String stripped = namespace.replace("_", "");
-        if (seen.add(stripped)) {
-            candidates.add(stripped + "/" + path);
-        }
-
-        // 3. Raw namespace as-is (e.g. supplementaries → supplementaries)
-        if (seen.add(namespace)) {
-            candidates.add(namespace + "/" + path);
-        }
-
-        return candidates;
     }
 
     // ---------- On-demand variant model generation ----------
@@ -133,24 +87,9 @@ public class VisualPaintingBakedModel implements BakedModel {
             return null; // Atlas not ready — don't cache, will retry
         }
 
-        // Try each candidate sprite path in priority order
-        TextureAtlasSprite sprite = null;
-        ResourceLocation spriteLoc = null;
-        for (String candidate : getCandidatePaths(namespace, path)) {
-            ResourceLocation loc = new ResourceLocation("overdueoverhauls", "item/paintings/" + candidate);
-            try {
-                TextureAtlasSprite s = atlas.apply(loc);
-                if (s != null && !s.contents().name().equals(MissingTextureAtlasSprite.getLocation())) {
-                    sprite = s;
-                    spriteLoc = loc;
-                    break;
-                }
-            } catch (Exception e) {
-                // Try next candidate
-            }
-        }
-
-        if (sprite == null) {
+        ResourceLocation spriteLoc = PaintingIconSpriteSource.iconId(namespace, path);
+        TextureAtlasSprite sprite = atlas.apply(spriteLoc);
+        if (sprite == null || sprite.contents().name().equals(MissingTextureAtlasSprite.getLocation())) {
             missingCache.put(cacheKey, true);
             return null;
         }

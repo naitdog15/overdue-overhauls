@@ -7,7 +7,7 @@ modId="overdueoverhauls"
 version="${mod_version}"
 displayName="Not Mine Legacy: Overdue Overhauls"
 authors="${mod_authors}"
-description='''Not Mine Legacy: Overdue Overhauls — Mock implementations inspired by Nekoma's favorite overhaul ideas.'''
+description='''Rail trains, cargo minecarts and vanilla-style overhauls for horses, donkeys, iron golems, dolphins and more. Some ideas inspired by Nekoma.'''
 
 [modproperties.overdueoverhauls]
 nmlBuiltAgainst="1.1.0"

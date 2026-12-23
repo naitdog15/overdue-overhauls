@@ -12,6 +12,7 @@ import net.minecraftforge.common.util.FakePlayer;
 import net.minecraftforge.event.entity.player.PlayerInteractEvent;
 import net.minecraftforge.eventbus.api.SubscribeEvent;
 import net.minecraftforge.fml.common.Mod;
+import net.minecraftforge.fml.ModList;
 import net.minecraftforge.registries.ForgeRegistries;
 
 /**
@@ -21,6 +22,8 @@ import net.minecraftforge.registries.ForgeRegistries;
  * painting variant that fits. This handler blocks that random behaviour —
  * paintings must first be assigned a variant through the Easel (from Easel
  * Does It) before they can be placed.
+ * <p>
+ * Only active when Easel Does It is installed; otherwise vanilla placement applies.
  * <p>
  * A painting item is considered "assigned" if it has an
  * {@code EntityTag.variant} NBT tag (e.g.
@@ -37,6 +40,9 @@ public final class PaintingPlacementHandler {
     public static void onRightClickBlock(PlayerInteractEvent.RightClickBlock event) {
         ItemStack stack = event.getItemStack();
         if (!(stack.getItem() instanceof HangingEntityItem)) return;
+
+        // Without Easel Does It there is no way to pick a variant, so keep vanilla's random placement
+        if (!ModList.get().isLoaded(EASEL_BLOCK_ID.getNamespace())) return;
 
         // Only block painting items — item frames are also HangingEntityItem
         if (!stack.is(net.minecraft.world.item.Items.PAINTING)) return;
